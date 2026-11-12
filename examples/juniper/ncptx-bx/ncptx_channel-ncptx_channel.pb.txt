@@ -19,22 +19,6 @@ nodes: {
             key: "CPTX_COSIM"
             value: "BX"
         }
-        env: {
-            key: "JUNOS_EVOLVED_CONTAINER"
-            value: "1"
-        }
-    }
-    interfaces: {
-        key: "eth5"
-        value: {
-          name: "et-0/0/0:0"
-        }
-    }
-    interfaces: {
-        key: "eth13"
-        value: {
-          name: "et-0/0/2:0"
-        }
     }
 }
 nodes: {
@@ -56,22 +40,6 @@ nodes: {
         env: {
             key: "CPTX_COSIM"
             value: "BX"
-        }
-        env: {
-            key: "JUNOS_EVOLVED_CONTAINER"
-            value: "1"
-        }
-    }
-    interfaces: {
-        key: "eth5"
-        value: {
-          name: "et-0/0/0:0"
-        }
-    }
-    interfaces: {
-        key: "eth13"
-        value: {
-          name: "et-0/0/2:0"
         }
     }
 }

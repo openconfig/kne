@@ -1,74 +1,59 @@
-name: "ncptx-cptx"
+# Two connected ncPTX in unchannelized mode.
+name: "ncptx-ncptx"
 nodes: {
-    name: "ncptx"
+    name: "ncptx1"
     vendor: JUNIPER
     model: "ncptx"
     os: "evo"
     config: {
       config_path: "/home/evo/configdisk/"
       config_file: "juniper.conf"
-      file: "juniper_channelized.config"
+      file: "juniper.config"
+      env: {
+        key: "CPTX_CHANNELIZED"
+        value: "0"
+      }
       cert: {
             self_signed: {
                 cert_name: "grpc-server-cert",
                 key_name: "N/A",
                 key_size: 4096,
             }
-        }
-    }
-    interfaces: {
-        key: "eth5"
-        value: {
-          name: "et-0/0/0:0"
-        }
-    }
-    interfaces: {
-        key: "eth13"
-        value: {
-          name: "et-0/0/1:0"
         }
     }
 }
 nodes: {
-    name: "cptx"
+    name: "ncptx2"
     vendor: JUNIPER
-    model: "cptx"
+    model: "ncptx"
     os: "evo"
     config: {
       config_path: "/home/evo/configdisk/"
       config_file: "juniper.conf"
-      file: "juniper_channelized.config"
+      file: "juniper.config"
+      env: {
+        key: "CPTX_CHANNELIZED"
+        value: "0"
+      }
       cert: {
             self_signed: {
                 cert_name: "grpc-server-cert",
                 key_name: "N/A",
                 key_size: 4096,
             }
-        }
-    }
-    interfaces: {
-        key: "eth4"
-        value: {
-          name: "et-0/0/0:0"
-        }
-    }
-    interfaces: {
-        key: "eth12"
-        value: {
-          name: "et-0/0/1:0"
         }
     }
 }
 
 links: {
-    a_node: "ncptx"
+    a_node: "ncptx1"
     a_int: "eth5"
-    z_node: "cptx"
-    z_int: "eth4"
+    z_node: "ncptx2"
+    z_int: "eth6"
 }
 links: {
-    a_node: "ncptx"
-    a_int: "eth13"
-    z_node: "cptx"
-    z_int: "eth12"
+    a_node: "ncptx1"
+    a_int: "eth6"
+    z_node: "ncptx2"
+    z_int: "eth5"
 }
