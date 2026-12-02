@@ -326,21 +326,26 @@ func TestResetCfg(t *testing.T) {
 
 	tests := []struct {
 		desc     string
-		wantErr  bool
+		wantErr  string
 		ni       *node.Impl
 		testFile string
 	}{
 		{
-			// successfully configure certificate
+			// modern revert-checkpoint syntax succeeds on first try
 			desc:     "success",
-			wantErr:  false,
 			ni:       ni,
 			testFile: "testdata/reset_config_success",
 		},
 		{
-			// device returns "Error: %s" -- we expect to fail
+			// modern syntax rejected on older SR Linux, falls back to legacy syntax
+			desc:     "legacy fallback success",
+			ni:       ni,
+			testFile: "testdata/reset_config_legacy_success",
+		},
+		{
+			// both modern and legacy commands fail -- preserves original error
 			desc:     "failure",
-			wantErr:  true,
+			wantErr:  "something bad happened",
 			ni:       ni,
 			testFile: "testdata/reset_config_failure",
 		},
@@ -379,8 +384,8 @@ func TestResetCfg(t *testing.T) {
 			ctx := context.Background()
 
 			err = n.ResetCfg(ctx)
-			if err != nil && !tt.wantErr {
-				t.Fatalf("resetting config failed, error: %+v\n", err)
+			if s := errdiff.Substring(err, tt.wantErr); s != "" {
+				t.Fatalf("ResetCfg() unexpected error: %s", s)
 			}
 		})
 	}

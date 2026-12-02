@@ -34,10 +34,11 @@ import (
 
 const (
 	scrapliPlatformName = "nokia_srl"
-	// srl-controller v0.6.0+ creates a named checkpoint "initial" on node startup
-	// configuration reset is therefore done by reverting to this checkpoint
-	configResetCmd = "/tools system configuration checkpoint initial revert"
-	pushCfgFile    = "/home/admin/kne-push-config"
+	// srl-controller v0.6.0+ creates a named checkpoint "initial" on node startup;
+	// configuration reset is therefore done by reverting to this checkpoint.
+	configResetCmd       = "/tools system configuration revert-checkpoint name initial"
+	configResetCmdLegacy = "/tools system configuration checkpoint initial revert"
+	pushCfgFile          = "/home/admin/kne-push-config"
 )
 
 var (
@@ -471,28 +472,43 @@ func defaults(pb *tpb.Node) *tpb.Node {
 }
 
 // ResetCfg resets the config of the node by reverting to a named checkpoint "initial"
-// that is created by srl-controller for each node.
-func (n *Node) ResetCfg(ctx context.Context) error {
+// that is created by srl-controller for each node. It tries the newer SR Linux
+// revert-checkpoint syntax first and falls back to the legacy checkpoint revert
+// syntax for older SR Linux releases.
+func (n *Node) ResetCfg(ctx context.Context) (retErr error) {
 	log.Infof("%s resetting config", n.Name())
 
-	err := n.SpawnCLIConn()
+	if err := n.SpawnCLIConn(); err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := n.cliConn.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+
+	resp, err := n.cliConn.SendConfig(configResetCmd)
 	if err != nil {
 		return err
 	}
+	if resp.Failed == nil {
+		log.Infof("%s - finished resetting config", n.Name())
+		return nil
+	}
 
-	resp, err := n.cliConn.SendConfig(
-		configResetCmd,
-	)
+	firstErr := resp.Failed
+	log.Infof("%s - modern checkpoint revert failed (%v), trying legacy syntax", n.Name(), firstErr)
+
+	resp, err = n.cliConn.SendConfig(configResetCmdLegacy)
 	if err != nil {
 		return err
 	}
-
 	if resp.Failed != nil {
-		return resp.Failed
+		return fmt.Errorf("failed to reset config: %w (legacy fallback failed: %w)", firstErr, resp.Failed)
 	}
-	log.Infof("%s - finished resetting config", n.Name())
 
-	return n.cliConn.Close()
+	log.Infof("%s - finished resetting config", n.Name())
+	return nil
 }
 
 // SpawnCLIConn spawns a CLI connection towards a Network OS using `kubectl exec` terminal and ensures CLI is ready
