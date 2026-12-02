@@ -1,9 +1,11 @@
 package wireutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -104,8 +106,17 @@ type fakeSubscriber struct {
 
 type fakeSubscription struct {
 	updates []netlink.LinkUpdate
-	err     error // if set, the subscription ends with this error
-	failErr error // if set, subscribing fails with this error
+	// blocking sends updates without watching done, as netlink does.
+	blocking bool
+	err      error // if set, the subscription ends with this error
+	failErr  error // if set, subscribing fails with this error
+	// start, if set, is waited for before sending anything.
+	start chan struct{}
+	// closed, if set, is closed once the subscription has ended and the
+	// watch has closed done.
+	closed chan struct{}
+	// exited, if set, is closed when the subscription goroutine returns.
+	exited chan struct{}
 }
 
 func (f *fakeSubscriber) subscribe(ch chan<- netlink.LinkUpdate, done <-chan struct{}, opts netlink.LinkSubscribeOptions) error {
@@ -120,19 +131,34 @@ func (f *fakeSubscriber) subscribe(ch chan<- netlink.LinkUpdate, done <-chan str
 		return s.failErr
 	}
 	go func() {
-		defer close(ch)
+		if s.exited != nil {
+			defer close(s.exited)
+		}
+		if s.start != nil {
+			<-s.start
+		}
 		for _, u := range s.updates {
+			if s.blocking {
+				ch <- u
+				continue
+			}
 			select {
 			case ch <- u:
 			case <-done:
+				close(ch)
 				return
 			}
 		}
 		if s.err != nil {
 			opts.ErrorCallback(s.err)
-			return
+		} else {
+			<-done
 		}
-		<-done
+		close(ch)
+		if s.closed != nil {
+			<-done
+			close(s.closed)
+		}
 	}()
 	return nil
 }
@@ -143,18 +169,27 @@ func (f *fakeSubscriber) numCalls() int {
 	return f.calls
 }
 
-func useFakeSubscriber(t *testing.T, f *fakeSubscriber) {
-	t.Helper()
-	oldSub, oldInit, oldMax := linkSubscribe, resubscribeInitialBackoff, resubscribeMaxBackoff
-	linkSubscribe = f.subscribe
-	resubscribeInitialBackoff, resubscribeMaxBackoff = time.Millisecond, 10*time.Millisecond
-	t.Cleanup(func() {
-		linkSubscribe, resubscribeInitialBackoff, resubscribeMaxBackoff = oldSub, oldInit, oldMax
-	})
+// testConfig returns a watch config that uses f and short backoffs.
+func testConfig(f *fakeSubscriber) watchConfig {
+	return watchConfig{
+		subscribe:      f.subscribe,
+		initialBackoff: time.Millisecond,
+		maxBackoff:     10 * time.Millisecond,
+	}
 }
 
 // selfNetNS is a network namespace path that any process can open.
 const selfNetNS = "/proc/self/ns/net"
+
+// waitClosed fails the test if ch is not closed within 5 seconds.
+func waitClosed(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
 
 func TestWatchAdminStateResubscribes(t *testing.T) {
 	const up = unix.IFF_UP
@@ -178,16 +213,15 @@ func TestWatchAdminStateResubscribes(t *testing.T) {
 			linkUpdate(unix.RTM_NEWLINK, 3, "eth2", 0),
 		},
 	}}}
-	useFakeSubscriber(t, f)
 
 	changes := make(chan adminChange, 16)
-	stop, err := WatchAdminState(selfNetNS, func(name string, adminUp bool) {
+	cancel, finished, err := watchAdminState(selfNetNS, func(name string, adminUp bool) {
 		changes <- adminChange{name, adminUp}
-	})
+	}, testConfig(f))
 	if err != nil {
-		t.Fatalf("WatchAdminState() failed: %v", err)
+		t.Fatalf("watchAdminState() failed: %v", err)
 	}
-	defer stop()
+	defer cancel()
 
 	want := []adminChange{{"lo", true}, {"eth1", true}, {"eth1", false}, {"eth1", true}, {"eth2", false}}
 	var got []adminChange
@@ -200,44 +234,70 @@ func TestWatchAdminStateResubscribes(t *testing.T) {
 		}
 	}
 	if diff := cmp.Diff(want, got); diff != "" {
-		t.Errorf("WatchAdminState() changes diff (-want +got):\n%s", diff)
+		t.Errorf("watchAdminState() changes diff (-want +got):\n%s", diff)
 	}
-	stop()
+	cancel()
+	waitClosed(t, finished, "the watch to end after cancel()")
 	if n := f.numCalls(); n != 3 {
-		t.Errorf("WatchAdminState() subscribed %d times, want 3", n)
+		t.Errorf("watchAdminState() subscribed %d times, want 3", n)
 	}
 	select {
 	case c := <-changes:
-		t.Errorf("unexpected admin change after stop: %+v", c)
+		t.Errorf("unexpected admin change after cancel: %+v", c)
 	default:
 	}
 }
 
-func TestWatchAdminStateStopWhileResubscribing(t *testing.T) {
-	f := &fakeSubscriber{scripts: []fakeSubscription{
-		{err: unix.ENOBUFS},
-		{failErr: unix.EBUSY},
-		{failErr: unix.EBUSY},
-		{failErr: unix.EBUSY},
-	}}
-	useFakeSubscriber(t, f)
-	stop, err := WatchAdminState(selfNetNS, func(string, bool) {})
+func TestWatchAdminStateStopDuringBackoff(t *testing.T) {
+	closed := make(chan struct{})
+	f := &fakeSubscriber{scripts: []fakeSubscription{{err: unix.ENOBUFS, closed: closed}}}
+	cfg := testConfig(f)
+	// Far longer than the test waits for stop.
+	cfg.initialBackoff, cfg.maxBackoff = time.Minute, time.Minute
+	cancel, finished, err := watchAdminState(selfNetNS, func(string, bool) {}, cfg)
 	if err != nil {
-		t.Fatalf("WatchAdminState() failed: %v", err)
+		t.Fatalf("watchAdminState() failed: %v", err)
 	}
-	deadline := time.Now().Add(5 * time.Second)
-	for f.numCalls() < 2 && time.Now().Before(deadline) {
-		time.Sleep(time.Millisecond)
+	// The subscription ended and the watch closed it, so it is about to
+	// wait out the backoff.
+	waitClosed(t, closed, "the first subscription to be closed")
+	cancel()
+	waitClosed(t, finished, "cancel() to interrupt the resubscribe backoff")
+	if n := f.numCalls(); n != 1 {
+		t.Errorf("watchAdminState() subscribed %d times, want 1", n)
 	}
-	stopped := make(chan struct{})
-	go func() {
-		stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stop() did not return while the watch was resubscribing")
+}
+
+func TestWatchAdminStateStopDrainsUpdates(t *testing.T) {
+	// More updates than the subscription channel holds, sent the way
+	// netlink sends them: blocking, without watching done.
+	var updates []netlink.LinkUpdate
+	for i := 0; i < 200; i++ {
+		updates = append(updates, linkUpdate(unix.RTM_NEWLINK, 2, "eth1", uint32(i%2)*unix.IFF_UP))
+	}
+	exited := make(chan struct{})
+	f := &fakeSubscriber{scripts: []fakeSubscription{{updates: updates, blocking: true, exited: exited}}}
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var calls atomic.Int32
+	cancel, finished, err := watchAdminState(selfNetNS, func(string, bool) {
+		// Hold the consumer on the first update so the channel fills.
+		if calls.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+	}, testConfig(f))
+	if err != nil {
+		t.Fatalf("watchAdminState() failed: %v", err)
+	}
+	waitClosed(t, entered, "the first admin change")
+	cancel()
+	close(release)
+	waitClosed(t, finished, "the watch to end after cancel()")
+	waitClosed(t, exited, "the subscription goroutine to exit after cancel()")
+	// Updates were waiting, but none may be reported after cancel.
+	if n := calls.Load(); n != 1 {
+		t.Errorf("watchAdminState() called onChange %d times, want 1", n)
 	}
 }
 
@@ -246,28 +306,70 @@ func TestWatchAdminStateEndsWhenNetNSGone(t *testing.T) {
 	if err := os.WriteFile(nsPath, nil, 0o600); err != nil {
 		t.Fatalf("WriteFile() failed: %v", err)
 	}
-	f := &fakeSubscriber{scripts: []fakeSubscription{{err: unix.ENOBUFS}}}
-	useFakeSubscriber(t, f)
-	// Remove the path before the watch resubscribes.
-	resubscribeInitialBackoff = 100 * time.Millisecond
-	stop, err := WatchAdminState(nsPath, func(string, bool) {})
+	// Hold the first subscription open until the path is gone, so the
+	// watch cannot resubscribe before that.
+	start := make(chan struct{})
+	f := &fakeSubscriber{scripts: []fakeSubscription{{err: unix.ENOBUFS, start: start}}}
+	cancel, finished, err := watchAdminState(nsPath, func(string, bool) {}, testConfig(f))
 	if err != nil {
-		t.Fatalf("WatchAdminState() failed: %v", err)
+		t.Fatalf("watchAdminState() failed: %v", err)
 	}
+	defer cancel()
 	if err := os.Remove(nsPath); err != nil {
 		t.Fatalf("Remove() failed: %v", err)
 	}
-	stopped := make(chan struct{})
-	go func() {
-		stop()
-		close(stopped)
-	}()
-	select {
-	case <-stopped:
-	case <-time.After(5 * time.Second):
-		t.Fatal("stop() did not return")
-	}
+	close(start)
+	// The watch must end on its own, without cancel.
+	waitClosed(t, finished, "the watch to end after the netns path was removed")
 	if n := f.numCalls(); n != 1 {
-		t.Errorf("WatchAdminState() subscribed %d times after the netns path was removed, want 1", n)
+		t.Errorf("watchAdminState() subscribed %d times, want 1", n)
+	}
+}
+
+func TestSubscribeLinksErrors(t *testing.T) {
+	tests := []struct {
+		desc       string
+		err        error
+		wantClosed bool
+	}{{
+		desc:       "an interrupted listing ends the subscription",
+		err:        netlink.ErrDumpInterrupted,
+		wantClosed: true,
+	}, {
+		desc: "other errors leave the subscription open",
+		err:  unix.EINVAL,
+	}}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			var errorCallback func(error)
+			subscribe := func(_ chan<- netlink.LinkUpdate, _ <-chan struct{}, opts netlink.LinkSubscribeOptions) error {
+				errorCallback = opts.ErrorCallback
+				return nil
+			}
+			s, err := subscribeLinks(selfNetNS, subscribe)
+			if err != nil {
+				t.Fatalf("subscribeLinks() failed: %v", err)
+			}
+			defer s.close()
+			errorCallback(tt.err)
+			select {
+			case <-s.done:
+				if !tt.wantClosed {
+					t.Errorf("subscribeLinks() closed the subscription after %v", tt.err)
+				}
+			default:
+				if tt.wantClosed {
+					t.Errorf("subscribeLinks() did not close the subscription after %v", tt.err)
+				}
+			}
+			// netlink reports the failed receive on the closed socket
+			// too. That must not replace the error that ended it.
+			if tt.wantClosed {
+				errorCallback(os.ErrClosed)
+			}
+			if got := s.err(); !errors.Is(got, tt.err) {
+				t.Errorf("subscribeLinks() err() = %v, want %v", got, tt.err)
+			}
+		})
 	}
 }

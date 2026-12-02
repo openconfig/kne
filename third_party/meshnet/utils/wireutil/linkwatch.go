@@ -16,15 +16,24 @@ import (
 // administratively up (IFF_UP).
 type AdminStateFunc func(ifName string, adminUp bool)
 
-// Hooks replaced by tests.
-var (
-	// linkSubscribe subscribes to link updates.
-	linkSubscribe = netlink.LinkSubscribeWithOptions
-	// resubscribeInitialBackoff and resubscribeMaxBackoff bound the wait
-	// before resubscribing after a subscription ends.
-	resubscribeInitialBackoff = 100 * time.Millisecond
-	resubscribeMaxBackoff     = 5 * time.Second
-)
+// subscribeFunc subscribes to link updates, like
+// netlink.LinkSubscribeWithOptions.
+type subscribeFunc func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, opts netlink.LinkSubscribeOptions) error
+
+// watchConfig holds what tests replace in a watch.
+type watchConfig struct {
+	subscribe subscribeFunc
+	// initialBackoff and maxBackoff bound the wait before resubscribing
+	// after a subscription ends.
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+}
+
+var defaultWatchConfig = watchConfig{
+	subscribe:      netlink.LinkSubscribeWithOptions,
+	initialBackoff: 100 * time.Millisecond,
+	maxBackoff:     5 * time.Second,
+}
 
 // WatchAdminState reports the admin state (IFF_UP) of the interfaces in the
 // network namespace at nsPath. onChange is called once for every interface
@@ -38,29 +47,51 @@ var (
 // then subscribes again and lists the existing interfaces, so onChange catches
 // up with any admin change it missed.
 //
-// The watch ends when stop is called or when nsPath can no longer be opened,
-// after which onChange is no longer called. stop waits for the watch to end
-// and may be called more than once.
+// The watch ends when stop is called or when nsPath no longer exists, after
+// which onChange is no longer called. stop waits for the watch to end and may
+// be called more than once.
 func WatchAdminState(nsPath string, onChange AdminStateFunc) (stop func(), err error) {
-	sub, err := subscribeLinks(nsPath)
+	cancel, finished, err := watchAdminState(nsPath, onChange, defaultWatchConfig)
 	if err != nil {
 		return nil, err
 	}
+	return func() {
+		cancel()
+		<-finished
+	}, nil
+}
+
+// watchAdminState is WatchAdminState with a config. cancel ends the watch
+// without waiting, and may be called more than once. finished is closed when
+// the watch has ended, whether cancel was called or not.
+func watchAdminState(nsPath string, onChange AdminStateFunc, cfg watchConfig) (cancel func(), finished <-chan struct{}, err error) {
+	sub, err := subscribeLinks(nsPath, cfg.subscribe)
+	if err != nil {
+		return nil, nil, err
+	}
 	done := make(chan struct{})
-	finished := make(chan struct{})
+	fin := make(chan struct{})
 	go func() {
-		defer close(finished)
+		defer close(fin)
 		w := newAdminWatcher(onChange)
-		backoff := resubscribeInitialBackoff
+		backoff := cfg.initialBackoff
 		for {
 			start := time.Now()
-			stopped := w.consume(sub.updates, done)
+			w.consume(sub.updates, done)
 			sub.close()
-			if stopped {
-				return
+			// netlink sends updates without watching done, so drain them
+			// until it notices the closed socket and closes the channel.
+			// Otherwise a send blocked on a full channel leaks its
+			// goroutine.
+			for range sub.updates {
 			}
-			if time.Since(start) > resubscribeMaxBackoff {
-				backoff = resubscribeInitialBackoff
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if time.Since(start) > cfg.maxBackoff {
+				backoff = cfg.initialBackoff
 			}
 			log.Warnf("WatchAdminState(%s): netlink subscription ended (%v); resubscribing to catch up on admin state", nsPath, sub.err())
 			for {
@@ -69,8 +100,8 @@ func WatchAdminState(nsPath string, onChange AdminStateFunc) (stop func(), err e
 					return
 				case <-time.After(backoff):
 				}
-				backoff = min(backoff*2, resubscribeMaxBackoff)
-				next, err := subscribeLinks(nsPath)
+				backoff = min(backoff*2, cfg.maxBackoff)
+				next, err := subscribeLinks(nsPath, cfg.subscribe)
 				if err == nil {
 					sub = next
 					break
@@ -85,10 +116,7 @@ func WatchAdminState(nsPath string, onChange AdminStateFunc) (stop func(), err e
 	}()
 
 	var once sync.Once
-	return func() {
-		once.Do(func() { close(done) })
-		<-finished
-	}, nil
+	return func() { once.Do(func() { close(done) }) }, fin, nil
 }
 
 // linkSubscription is one netlink link subscription in a network namespace.
@@ -103,7 +131,7 @@ type linkSubscription struct {
 
 // subscribeLinks subscribes to link updates in the network namespace at
 // nsPath, starting with the existing links.
-func subscribeLinks(nsPath string) (*linkSubscription, error) {
+func subscribeLinks(nsPath string, subscribe subscribeFunc) (*linkSubscription, error) {
 	nsh, err := netns.GetFromPath(nsPath)
 	if err != nil {
 		return nil, fmt.Errorf("could not open netns %s: %w", nsPath, err)
@@ -116,14 +144,26 @@ func subscribeLinks(nsPath string) (*linkSubscription, error) {
 		updates: make(chan netlink.LinkUpdate, 64),
 		done:    make(chan struct{}),
 	}
-	if err := linkSubscribe(s.updates, s.done, netlink.LinkSubscribeOptions{
+	if err := subscribe(s.updates, s.done, netlink.LinkSubscribeOptions{
 		Namespace:    &nsh,
 		ListExisting: true,
 		ErrorCallback: func(err error) {
 			log.Debugf("WatchAdminState(%s): netlink subscription error: %v", nsPath, err)
 			s.mu.Lock()
+			defer s.mu.Unlock()
+			select {
+			case <-s.done:
+				// Closing the socket makes the next receive fail. Keep
+				// the error that ended the subscription instead.
+				return
+			default:
+			}
 			s.lastErr = err
-			s.mu.Unlock()
+			// A link changed during the listing, which may then have
+			// left it out. Subscribe again for a complete listing.
+			if errors.Is(err, netlink.ErrDumpInterrupted) {
+				s.close()
+			}
 		},
 	}); err != nil {
 		s.close()
@@ -162,16 +202,22 @@ func newAdminWatcher(onChange AdminStateFunc) *adminWatcher {
 }
 
 // consume calls onChange for admin state transitions in updates until updates
-// is closed, in which case it returns false, or done is closed, in which case
-// it returns true.
-func (w *adminWatcher) consume(updates <-chan netlink.LinkUpdate, done <-chan struct{}) bool {
+// or done is closed. Once done is closed, onChange is not called again.
+func (w *adminWatcher) consume(updates <-chan netlink.LinkUpdate, done <-chan struct{}) {
 	for {
+		// select picks among ready cases at random, so check done
+		// first.
 		select {
 		case <-done:
-			return true
+			return
+		default:
+		}
+		select {
+		case <-done:
+			return
 		case u, ok := <-updates:
 			if !ok {
-				return false
+				return
 			}
 			w.update(u)
 		}

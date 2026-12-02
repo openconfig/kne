@@ -80,7 +80,7 @@ func TestWatchAdminStateSurvivesOverflow(t *testing.T) {
 		}
 		mu.Lock()
 		defer mu.Unlock()
-		t.Fatalf("watch never reported %s admin up=%t (last reported up=%t, any=%t)", ifName, want, latest, seen)
+		t.Fatalf("WatchAdminState(%q) last reported %s admin up=%t (seen=%t), want %t", netNS.Path(), ifName, latest, seen, want)
 	}
 	waitFor(false)
 
