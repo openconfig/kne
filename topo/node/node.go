@@ -575,6 +575,18 @@ const (
 	v6ProxyRunAsUser = 65532
 )
 
+// v6ProxyShellCommand returns the /bin/sh -c command that runs socat to forward
+// external IPv6 traffic on nodePort to 127.0.0.1:nodePort. When BBR is allowed
+// by the host kernel, it requests TCP_CONGESTION=bbr (level 6 = IPPROTO_TCP,
+// optname 13 = TCP_CONGESTION) on the WAN-facing listening socket so streams
+// leaving the cluster ramp up reliably without setting BBR host-wide.
+func v6ProxyShellCommand(nodePort int32) string {
+	return fmt.Sprintf(
+		`opts="fork,reuseaddr,max-children=%d"; grep -qw bbr /proc/sys/net/ipv4/tcp_allowed_congestion_control 2>/dev/null && opts="$opts,setsockopt-string=6:13:bbr"; exec socat "TCP6-LISTEN:%d,$opts" "TCP4:127.0.0.1:%d"`,
+		defaultSocatMaxChildren, nodePort, nodePort,
+	)
+}
+
 // CreateService creates services for the node based on the underlying proto.
 func (n *Impl) CreateService(ctx context.Context) (rErr error) {
 	if len(n.Proto.Services) == 0 {
@@ -674,12 +686,10 @@ func (n *Impl) CreateService(ctx context.Context) (rErr error) {
 			if svc, ok := n.Proto.Services[uint32(sp.Port)]; ok && svc.GetExternalIpv6() {
 				if sp.NodePort > 0 {
 					proxyContainers = append(proxyContainers, corev1.Container{
-						Name:  fmt.Sprintf("socat-%d", sp.NodePort),
-						Image: DefaultV6ProxyImage,
-						Args: []string{
-							fmt.Sprintf("TCP6-LISTEN:%d,fork,reuseaddr,max-children=%d", sp.NodePort, defaultSocatMaxChildren),
-							fmt.Sprintf("TCP4:127.0.0.1:%d", sp.NodePort),
-						},
+						Name:            fmt.Sprintf("socat-%d", sp.NodePort),
+						Image:           DefaultV6ProxyImage,
+						Command:         []string{"/bin/sh", "-c"},
+						Args:            []string{v6ProxyShellCommand(sp.NodePort)},
 						ImagePullPolicy: corev1.PullIfNotPresent,
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: pointer.Bool(false),

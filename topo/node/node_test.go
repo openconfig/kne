@@ -700,9 +700,12 @@ func TestCreateServiceExternalIPv6(t *testing.T) {
 	if len(c.Resources.Requests) == 0 || len(c.Resources.Limits) == 0 {
 		t.Errorf("expected explicit Requests and Limits on proxy container")
 	}
-	wantArg := fmt.Sprintf("TCP6-LISTEN:30058,fork,reuseaddr,max-children=%d", defaultSocatMaxChildren)
-	if c.Args[0] != wantArg {
-		t.Errorf("container args[0] = %q, want %q", c.Args[0], wantArg)
+	if diff := cmp.Diff([]string{"/bin/sh", "-c"}, c.Command); diff != "" {
+		t.Errorf("container command diff (-want +got):\n%s", diff)
+	}
+	wantArg := v6ProxyShellCommand(30058)
+	if len(c.Args) != 1 || c.Args[0] != wantArg {
+		t.Errorf("container args = %q, want [%q]", c.Args, wantArg)
 	}
 }
 
@@ -1099,12 +1102,10 @@ func TestExternalIPv6DaemonSet(t *testing.T) {
 						},
 					},
 					Containers: []corev1.Container{{
-						Name:  "socat-30058",
-						Image: DefaultV6ProxyImage,
-						Args: []string{
-							fmt.Sprintf("TCP6-LISTEN:30058,fork,reuseaddr,max-children=%d", defaultSocatMaxChildren),
-							"TCP4:127.0.0.1:30058",
-						},
+						Name:            "socat-30058",
+						Image:           DefaultV6ProxyImage,
+						Command:         []string{"/bin/sh", "-c"},
+						Args:            []string{v6ProxyShellCommand(30058)},
 						ImagePullPolicy: corev1.PullIfNotPresent,
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: pointer.Bool(false),
