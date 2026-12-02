@@ -66,7 +66,7 @@ func TestListenConfigAndDialerBBR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListenConfig().Listen() failed: %v", err)
 	}
-	defer lis.Close()
+	defer func() { _ = lis.Close() }()
 
 	acceptedCh := make(chan net.Conn, 1)
 	errCh := make(chan error, 1)
@@ -83,12 +83,12 @@ func TestListenConfigAndDialerBBR(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Dialer().DialContext() failed: %v", err)
 	}
-	defer clientConn.Close()
+	defer func() { _ = clientConn.Close() }()
 
 	var serverConn net.Conn
 	select {
 	case serverConn = <-acceptedCh:
-		defer serverConn.Close()
+		defer func() { _ = serverConn.Close() }()
 	case err := <-errCh:
 		t.Fatalf("Accept() failed: %v", err)
 	}
