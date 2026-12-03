@@ -326,7 +326,7 @@ func TestResetCfg(t *testing.T) {
 
 	tests := []struct {
 		desc     string
-		wantErr  string
+		wantErrs []string
 		ni       *node.Impl
 		testFile string
 	}{
@@ -343,9 +343,9 @@ func TestResetCfg(t *testing.T) {
 			testFile: "testdata/reset_config_legacy_success",
 		},
 		{
-			// both modern and legacy commands fail -- preserves original error
+			// both modern and legacy commands fail -- preserves both errors
 			desc:     "failure",
-			wantErr:  "something bad happened",
+			wantErrs: []string{"something bad happened", "Unknown token 'checkpoint'"},
 			ni:       ni,
 			testFile: "testdata/reset_config_failure",
 		},
@@ -384,8 +384,16 @@ func TestResetCfg(t *testing.T) {
 			ctx := context.Background()
 
 			err = n.ResetCfg(ctx)
-			if s := errdiff.Substring(err, tt.wantErr); s != "" {
-				t.Fatalf("ResetCfg() unexpected error: %s", s)
+			if len(tt.wantErrs) == 0 {
+				if err != nil {
+					t.Fatalf("ResetCfg() unexpected error: %v", err)
+				}
+				return
+			}
+			for _, want := range tt.wantErrs {
+				if s := errdiff.Substring(err, want); s != "" {
+					t.Fatalf("ResetCfg() unexpected error: %s", s)
+				}
 			}
 		})
 	}

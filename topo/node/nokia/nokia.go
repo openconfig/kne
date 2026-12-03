@@ -501,7 +501,7 @@ func (n *Node) ResetCfg(ctx context.Context) (retErr error) {
 
 	resp, err = n.cliConn.SendConfig(configResetCmdLegacy)
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to reset config: %w (legacy fallback failed: %w)", firstErr, err)
 	}
 	if resp.Failed != nil {
 		return fmt.Errorf("failed to reset config: %w (legacy fallback failed: %w)", firstErr, resp.Failed)
