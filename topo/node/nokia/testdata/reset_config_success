@@ -15,8 +15,8 @@ loaded initial configuration
 --{ running }--[  ]--
 A:pod1# enter candidate private
 --{ candidate private private-admin }--[  ]--
-A:pod1# /tools system configuration checkpoint initial revert
-/system/configuration/checkpoint[id=initial]:
+A:pod1# /tools system configuration revert-checkpoint name initial
+/system/configuration:
     Reverting to checkpoint 0 (name 'initial' comment '')
 
 /:
