@@ -15,12 +15,17 @@ loaded initial configuration
 --{ running }--[  ]--
 A:pod1# enter candidate private
 --{ candidate private private-admin }--[  ]--
-A:pod1# /tools system configuration checkpoint initial revert
+A:pod1# /tools system configuration revert-checkpoint name initial
 Error: something bad happened
 --{ + candidate private private-admin }--[  ]--
 A:pod1#
 --{ + candidate private private-admin }--[  ]--
-A:pod1# discard now 
+A:pod1# /tools system configuration checkpoint initial revert
+Parsing error: Unknown token 'checkpoint'.
+--{ + candidate private private-admin }--[  ]--
+A:pod1#
+--{ + candidate private private-admin }--[  ]--
+A:pod1# discard now
 Nothing to discard. Leaving candidate mode.
 --{ + running }--[  ]--
 A:pod1#
