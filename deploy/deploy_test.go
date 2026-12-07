@@ -27,6 +27,7 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kversion "k8s.io/apimachinery/pkg/version"
@@ -774,6 +775,98 @@ func (f *fakeWatch) Stop() {
 
 func (f *fakeWatch) ResultChan() <-chan watch.Event {
 	return f.ch
+}
+
+// TestHealthyWatchFailures covers the health checks that watch a deployment or the meshnet
+// daemonset: a failure must be reported with its real cause, and the watch must be stopped.
+func TestHealthyWatchFailures(t *testing.T) {
+	watchErr := errors.New("connection refused")
+	expired := &metav1.Status{
+		Status:  metav1.StatusFailure,
+		Code:    410,
+		Reason:  metav1.StatusReasonExpired,
+		Message: "too old resource version: 1 (2)",
+	}
+	tests := []struct {
+		desc        string
+		resource    string // "deployments" checks deploymentHealthy, "daemonsets" checks MeshnetSpec.Healthy
+		watchErr    error
+		events      []watch.Event
+		wantErr     string
+		wantExpired bool // the returned error must still be recognized as a 410 Expired API error
+	}{{
+		desc:     "deployment watch cannot be created",
+		resource: "deployments",
+		watchErr: watchErr,
+		wantErr:  `failed to create watcher for deployment "test-ns": connection refused`,
+	}, {
+		desc:        "deployment watch error event",
+		resource:    "deployments",
+		events:      []watch.Event{{Type: watch.Error, Object: expired}},
+		wantErr:     "too old resource version",
+		wantExpired: true,
+	}, {
+		desc:     "deployment unexpected object",
+		resource: "deployments",
+		events:   []watch.Event{{Type: watch.Added, Object: &appsv1.DaemonSet{}}},
+		wantErr:  "invalid object type: *v1.DaemonSet",
+	}, {
+		desc:     "meshnet watch cannot be created",
+		resource: "daemonsets",
+		watchErr: watchErr,
+		wantErr:  "failed to create watcher for meshnet daemonset: connection refused",
+	}, {
+		desc:        "meshnet watch error event",
+		resource:    "daemonsets",
+		events:      []watch.Event{{Type: watch.Error, Object: expired}},
+		wantErr:     "too old resource version",
+		wantExpired: true,
+	}, {
+		desc:     "meshnet unexpected object",
+		resource: "daemonsets",
+		events:   []watch.Event{{Type: watch.Added, Object: &appsv1.Deployment{}}},
+		wantErr:  "invalid object type: *v1.Deployment",
+	}}
+	for _, tt := range tests {
+		t.Run(tt.desc, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			ki := fake.NewSimpleClientset()
+			var fw *fakeWatch
+			ki.PrependWatchReactor(tt.resource, func(ktest.Action) (bool, watch.Interface, error) {
+				if tt.watchErr != nil {
+					return true, nil, tt.watchErr
+				}
+				fw = newFakeWatch(tt.events)
+				return true, fw, nil
+			})
+
+			var err error
+			if tt.resource == "deployments" {
+				err = deploymentHealthy(ctx, ki, "test-ns")
+			} else {
+				m := &MeshnetSpec{}
+				m.SetKClient(ki)
+				err = m.Healthy(ctx)
+			}
+			if s := errdiff.Substring(err, tt.wantErr); s != "" {
+				t.Fatalf("unexpected error: %s", s)
+			}
+			if tt.watchErr != nil && !errors.Is(err, tt.watchErr) {
+				t.Errorf("error %v does not wrap %v", err, tt.watchErr)
+			}
+			if got := apierrors.IsResourceExpired(err); got != tt.wantExpired {
+				t.Errorf("apierrors.IsResourceExpired(%v) = %v, want %v", err, got, tt.wantExpired)
+			}
+			if fw != nil {
+				select {
+				case <-fw.done:
+				default:
+					t.Errorf("watch was not stopped")
+				}
+			}
+		})
+	}
 }
 
 //go:generate go run github.com/golang/mock/mockgen@v1.6.0 -destination=mocks/mock_dnetwork.go -package=mocks github.com/moby/moby/client NetworkAPIClient
