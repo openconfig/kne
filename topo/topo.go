@@ -387,7 +387,10 @@ func isNodeReady(node *corev1.Node) bool {
 func (m *Manager) Delete(ctx context.Context) error {
 	log.Infof("Topology:\n%v", prototext.Format(m.topo))
 	if _, err := m.kClient.CoreV1().Namespaces().Get(ctx, m.topo.Name, metav1.GetOptions{}); err != nil {
-		return fmt.Errorf("topology %q does not exist in cluster", m.topo.Name)
+		if apierrors.IsNotFound(err) {
+			return fmt.Errorf("topology %q does not exist in cluster", m.topo.Name)
+		}
+		return fmt.Errorf("failed to get namespace for topology %q: %w", m.topo.Name, err)
 	}
 
 	// Delete topology nodes.
