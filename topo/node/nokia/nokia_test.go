@@ -515,19 +515,24 @@ func TestEscapeConfig(t *testing.T) {
 			want:  `set / system location \"set with config push\"`,
 		},
 		{
-			desc:  "dollar signs",
+			desc:  "password with dollar unchanged",
+			input: `set / system aaa authentication admin-user admin password example$password`,
+			want:  `set / system aaa authentication admin-user admin password example$password`,
+		},
+		{
+			desc:  "dollar signs passthrough",
 			input: "set / system location $(value)",
-			want:  `set / system location \$(value)`,
+			want:  "set / system location $(value)",
 		},
 		{
-			desc:  "backticks",
+			desc:  "backticks passthrough",
 			input: "set / system location `value`",
-			want:  "set / system location \\`value\\`",
+			want:  "set / system location `value`",
 		},
 		{
-			desc:  "backslashes and dollar signs",
+			desc:  "backslashes and dollar signs passthrough",
 			input: `set / system location \path\$ENV`,
-			want:  `set / system location \\path\\\$ENV`,
+			want:  `set / system location \path\$ENV`,
 		},
 	}
 
