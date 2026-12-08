@@ -973,6 +973,7 @@ func TestDelete(t *testing.T) {
 		watchEvents           []watch.Event
 		watchErr              error
 		closeWatch            bool
+		getNSErr              error
 		deleteNSErr           error
 		wantWatchStopped      bool
 		wantWatchBeforeDelete bool
@@ -1015,6 +1016,21 @@ func TestDelete(t *testing.T) {
 		},
 		skipWait: true,
 		wantErr:  "does not exist in cluster",
+	}, {
+		desc: "delete - namespace get error not reported as non-existent topo",
+		topo: &tpb.Topology{
+			Name: "test",
+		},
+		k8sObjects: []runtime.Object{
+			&corev1.Namespace{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "test",
+				},
+			},
+		},
+		skipWait: true,
+		getNSErr: errors.New("connection refused"),
+		wantErr:  `failed to get namespace for topology "test": connection refused`,
 	}, {
 		desc: "delete an existing topo",
 		topo: &tpb.Topology{
@@ -1309,6 +1325,11 @@ func TestDelete(t *testing.T) {
 				}()
 				return true, fw, nil
 			})
+			if tt.getNSErr != nil {
+				kf.PrependReactor("get", "namespaces", func(action ktest.Action) (bool, runtime.Object, error) {
+					return true, nil, tt.getNSErr
+				})
+			}
 			if tt.deleteNSErr != nil {
 				kf.PrependReactor("delete", "namespaces", func(action ktest.Action) (bool, runtime.Object, error) {
 					return true, nil, tt.deleteNSErr
@@ -1327,6 +1348,9 @@ func TestDelete(t *testing.T) {
 			err = m.Delete(ctx)
 			if s := errdiff.Check(err, tt.wantErr); s != "" {
 				t.Errorf("Delete() unexpected err: %s", s)
+			}
+			if tt.getNSErr != nil && !errors.Is(err, tt.getNSErr) {
+				t.Errorf("Delete() err %v does not wrap %v", err, tt.getNSErr)
 			}
 			if tt.wantWatchStopped {
 				if fw == nil {
