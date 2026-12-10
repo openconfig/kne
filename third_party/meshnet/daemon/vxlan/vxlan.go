@@ -1,22 +1,24 @@
-// Package vxlan implements VXLAN overlay link creation and network interface management for meshnet daemon.
+// Package vxlan implements VXLAN overlay link creation, host-side veth+tc wiring,
+// and carrier propagation for the meshnet daemon.
 package vxlan
 
 import (
 	"fmt"
+	"hash/fnv"
 	"math/rand/v2"
 	"net"
-	"strconv"
-	"strings"
+	"sync"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	log "github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
+	"golang.org/x/sys/unix"
 
 	mpb "github.com/openconfig/kne/third_party/meshnet/daemon/proto/meshnet/v1beta1"
 	"github.com/openconfig/kne/third_party/meshnet/utils/wireutil"
 )
 
-var vxLanOvrlyLogger *log.Entry = nil
+var vxLanOvrlyLogger = log.WithFields(log.Fields{"daemon": "meshnetd", "overlay": "vxLAN"})
 
 // VxLan represents the configuration for a VXLAN overlay interface.
 type VxLan struct {
@@ -25,23 +27,532 @@ type VxLan struct {
 	ID       int
 }
 
+// LinkSpec describes the desired state of one cross-node VXLAN link on a local pod.
+type LinkSpec struct {
+	TopoNs     string
+	PodName    string
+	NetNS      string
+	IntfName   string
+	IntfIP     string
+	PeerNodeIP string
+	VNI        int
+	LinkUID    int64
+	MTU        int
+	NodeIntf   string
+}
+
+// linkKey uniquely identifies a cross-node VXLAN link on this node.
+type linkKey struct {
+	topoNs  string
+	linkUID int64
+}
+
+// Link tracks a plumbed cross-node VXLAN link in memory so steady-state reconciles
+// skip already-configured links in O(1) without netns switches or netlink writes.
+type Link struct {
+	TopoNs       string
+	PodName      string
+	NetNS        string
+	IntfName     string
+	LinkUID      int64
+	PeerNodeIP   string
+	VNI          int
+	HostVethName string
+	HostVxName   string
+
+	mu      sync.Mutex
+	carrier *carrierPusher
+}
+
+type linkRegistry struct {
+	mu    sync.Mutex
+	links map[linkKey]*Link
+}
+
+var activeLinks = &linkRegistry{links: map[linkKey]*Link{}}
+
+// defaultParentCache caches the host's default-route interface name so reconcile
+// does not issue RouteGet(1.1.1.1) on every link.
+var defaultParentCache = struct {
+	mu   sync.Mutex
+	intf string
+}{}
+
 // InitLogger initializes the logrus logger for the VXLAN overlay daemon.
 func InitLogger() {
 	vxLanOvrlyLogger = log.WithFields(log.Fields{"daemon": "meshnetd", "overlay": "vxLAN"})
 }
 
-// CreateOrUpdate creates or updates the vxlan on the node.
-// Returns whether the VXLAN interface was created or recreated (true), and any error.
-func CreateOrUpdate(v *mpb.RemotePod) (bool, error) {
-	var srcIntf string
-	var err error
-	srcIntf = v.NodeIntf
-	if srcIntf == "" {
-		/// Looking up default interface
-		_, srcIntf, err = getSource()
+// HostIntfNames computes deterministic host-netns interface names (<=15 chars) for
+// a pod's cross-node VXLAN link: the host end of the pod veth pair (vxh-...) and
+// the host VXLAN device (vx-...).
+func HostIntfNames(kubeNs, podName string, linkUID int64) (hostVethName, hostVxName string) {
+	h := fnv.New32a()
+	fmt.Fprintf(h, "%s/%s/%d", kubeNs, podName, linkUID)
+	sum := h.Sum32()
+	return fmt.Sprintf("vxh-%08x", sum), fmt.Sprintf("vx-%08x", sum)
+}
+
+func resolveParentIF(nodeIntf string) (netlink.Link, error) {
+	if nodeIntf != "" {
+		l, err := netlink.LinkByName(nodeIntf)
 		if err != nil {
-			return false, err
+			return nil, fmt.Errorf("failed to get parent interface %s: %w", nodeIntf, err)
 		}
+		return l, nil
+	}
+
+	defaultParentCache.mu.Lock()
+	cached := defaultParentCache.intf
+	defaultParentCache.mu.Unlock()
+
+	if cached != "" {
+		if l, err := netlink.LinkByName(cached); err == nil {
+			return l, nil
+		}
+	}
+
+	_, srcIntf, err := getSource()
+	if err != nil {
+		return nil, err
+	}
+	l, err := netlink.LinkByName(srcIntf)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get default parent interface %s: %w", srcIntf, err)
+	}
+
+	defaultParentCache.mu.Lock()
+	defaultParentCache.intf = srcIntf
+	defaultParentCache.mu.Unlock()
+	return l, nil
+}
+
+// ReconcilePodLinks reconciles all cross-node VXLAN links for a single local pod.
+//
+// Each link is plumbed as:
+//
+//	[pod netns] ethX <--veth--> [host netns] vxh-<hash> <--tc mirred--> vx-<hash>
+//
+// Already-registered links whose (NetNS, IntfName, PeerNodeIP, VNI) match are skipped
+// in O(1) with zero netns switches or netlink calls. New or updated links are batched
+// so the pod netns is entered at most twice (once to inspect, once to bring up newly
+// created interfaces). Already-existing pod interfaces are never forced admin-up,
+// preserving NOS admin-down state across reconciles and daemon restarts.
+func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
+	if len(specs) == 0 {
+		return nil
+	}
+
+	// Fast path: filter out links that are already registered and unchanged.
+	var pending []LinkSpec
+	activeLinks.mu.Lock()
+	for _, spec := range specs {
+		key := linkKey{topoNs: topoNs, linkUID: spec.LinkUID}
+		if cur, ok := activeLinks.links[key]; ok &&
+			cur.NetNS == netNS &&
+			cur.IntfName == spec.IntfName &&
+			cur.PeerNodeIP == spec.PeerNodeIP &&
+			cur.VNI == spec.VNI {
+			continue
+		}
+		pending = append(pending, spec)
+	}
+	activeLinks.mu.Unlock()
+
+	if len(pending) == 0 {
+		return nil
+	}
+
+	podNs, err := ns.GetNS(netNS)
+	if err != nil {
+		return fmt.Errorf("could not open netns %s: %w", netNS, err)
+	}
+	defer podNs.Close()
+
+	// Inspect all existing interfaces inside podNs in a single netns switch.
+	existingPodLinks := make(map[string]string) // name -> link type
+	if err := podNs.Do(func(_ ns.NetNS) error {
+		list, err := netlink.LinkList()
+		if err != nil {
+			return err
+		}
+		for _, l := range list {
+			existingPodLinks[l.Attrs().Name] = l.Type()
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("failed to list links in netns %s: %w", netNS, err)
+	}
+
+	txqLen := wireutil.GetLinkTxQLen()
+	type newPodLink struct {
+		name  string
+		ipNet *net.IPNet
+	}
+	var newlyCreated []newPodLink
+	var stalePodIntfs []string
+
+	// Identify any non-veth interfaces in podNs that need to be removed before
+	// creating the veth pair (e.g., migrating from bare vxlan or TAP).
+	for _, spec := range pending {
+		if typ, exists := existingPodLinks[spec.IntfName]; exists && typ != "veth" {
+			stalePodIntfs = append(stalePodIntfs, spec.IntfName)
+			delete(existingPodLinks, spec.IntfName)
+		}
+	}
+	if len(stalePodIntfs) > 0 {
+		if err := podNs.Do(func(_ ns.NetNS) error {
+			for _, name := range stalePodIntfs {
+				if l, err := netlink.LinkByName(name); err == nil {
+					vxLanOvrlyLogger.Infof("Removing stale non-veth interface %s (%s) from %s", name, l.Type(), netNS)
+					if err := netlink.LinkDel(l); err != nil {
+						return fmt.Errorf("failed to delete stale interface %s: %w", name, err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	type readyEntry struct {
+		link        *Link
+		requestSync bool
+	}
+	var toRegister []readyEntry
+
+	for _, spec := range pending {
+		var ipNet *net.IPNet
+		if spec.IntfIP != "" {
+			ipAddr, ipSubnet, err := net.ParseCIDR(spec.IntfIP)
+			if err != nil {
+				return fmt.Errorf("error parsing CIDR %s for %s@%s: %w", spec.IntfIP, podName, spec.IntfName, err)
+			}
+			ipNet = &net.IPNet{IP: ipAddr, Mask: ipSubnet.Mask}
+		}
+
+		peerIP := net.ParseIP(spec.PeerNodeIP)
+		if peerIP == nil {
+			return fmt.Errorf("invalid peer VTEP IP %q for %s@%s", spec.PeerNodeIP, podName, spec.IntfName)
+		}
+
+		parentIF, err := resolveParentIF(spec.NodeIntf)
+		if err != nil {
+			return err
+		}
+
+		hostVethName, hostVxName := HostIntfNames(topoNs, podName, spec.LinkUID)
+		vxLink, vxCreated, err := ensureHostVxlan(hostVxName, parentIF.Attrs().Index, peerIP, spec.VNI, spec.MTU, txqLen)
+		if err != nil {
+			return fmt.Errorf("ensuring host vxlan %s for %s@%s: %w", hostVxName, podName, spec.IntfName, err)
+		}
+
+		effectiveMTU := vxLink.Attrs().MTU
+
+		// Check whether the host veth + pod veth pair already exists (adoption after
+		// daemon restart or peer IP update).
+		vxhLink, vxhErr := netlink.LinkByName(hostVethName)
+		_, podHasVeth := existingPodLinks[spec.IntfName]
+		adopted := vxhErr == nil && vxhLink.Type() == "veth" && podHasVeth
+
+		if !adopted {
+			// Clean up any half-plumbed leftover before creating the fresh pair.
+			if vxhErr == nil {
+				_ = netlink.LinkDel(vxhLink)
+			}
+			if podHasVeth {
+				_ = podNs.Do(func(_ ns.NetNS) error {
+					if l, err := netlink.LinkByName(spec.IntfName); err == nil {
+						return netlink.LinkDel(l)
+					}
+					return nil
+				})
+			}
+
+			veth := &netlink.Veth{
+				LinkAttrs: netlink.LinkAttrs{
+					Name:   hostVethName,
+					MTU:    effectiveMTU,
+					TxQLen: txqLen,
+				},
+				PeerName:      spec.IntfName,
+				PeerNamespace: netlink.NsFd(podNs.Fd()),
+			}
+			if err := netlink.LinkAdd(veth); err != nil {
+				return fmt.Errorf("failed to create veth pair %s <-> %s in %s: %w", hostVethName, spec.IntfName, netNS, err)
+			}
+			vxhLink, err = netlink.LinkByName(hostVethName)
+			if err != nil {
+				return fmt.Errorf("failed to look up host veth %s: %w", hostVethName, err)
+			}
+			if err := netlink.LinkSetUp(vxhLink); err != nil {
+				return fmt.Errorf("failed to set host veth %s up: %w", hostVethName, err)
+			}
+			newlyCreated = append(newlyCreated, newPodLink{name: spec.IntfName, ipNet: ipNet})
+		}
+
+		// Ensure bidirectional tc mirred redirect between hostVethName and hostVxName.
+		if err := ensureTCBidirectionalRedirect(vxhLink, vxLink); err != nil {
+			return fmt.Errorf("failed to wire tc redirect %s <-> %s: %w", hostVethName, hostVxName, err)
+		}
+
+		vxLanOvrlyLogger.Infof("Configured VXLAN link %s@%s (UID %d, VNI %d, peer %s, vxh=%s, vx=%s, adopted=%t, vxCreated=%t)",
+			podName, spec.IntfName, spec.LinkUID, spec.VNI, spec.PeerNodeIP, hostVethName, hostVxName, adopted, vxCreated)
+
+		l := &Link{
+			TopoNs:       topoNs,
+			PodName:      podName,
+			NetNS:        netNS,
+			IntfName:     spec.IntfName,
+			LinkUID:      spec.LinkUID,
+			PeerNodeIP:   spec.PeerNodeIP,
+			VNI:          spec.VNI,
+			HostVethName: hostVethName,
+			HostVxName:   hostVxName,
+		}
+		toRegister = append(toRegister, readyEntry{link: l, requestSync: adopted})
+	}
+
+	// Bring up all newly created pod interfaces in a single netns switch.
+	if len(newlyCreated) > 0 {
+		if err := podNs.Do(func(_ ns.NetNS) error {
+			for _, nl := range newlyCreated {
+				podLink, err := netlink.LinkByName(nl.name)
+				if err != nil {
+					return fmt.Errorf("failed to look up %q in %s: %w", nl.name, netNS, err)
+				}
+				if err := netlink.LinkSetTxQLen(podLink, txqLen); err != nil {
+					vxLanOvrlyLogger.Warnf("failed to set txqueuelen %d on %s in %s: %v", txqLen, nl.name, netNS, err)
+				}
+				if err := netlink.LinkSetUp(podLink); err != nil {
+					return fmt.Errorf("failed to set %q up in %s: %w", nl.name, netNS, err)
+				}
+				if nl.ipNet != nil {
+					if err := netlink.AddrAdd(podLink, &netlink.Addr{IPNet: nl.ipNet}); err != nil {
+						return fmt.Errorf("failed to add IP %v to %q: %w", nl.ipNet, nl.name, err)
+					}
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+
+	for _, entry := range toRegister {
+		registerLink(entry.link, entry.requestSync)
+	}
+
+	return nil
+}
+
+func registerLink(l *Link, requestSync bool) {
+	key := linkKey{topoNs: l.TopoNs, linkUID: l.LinkUID}
+	activeLinks.mu.Lock()
+	old := activeLinks.links[key]
+	activeLinks.links[key] = l
+	activeLinks.mu.Unlock()
+
+	if old != nil {
+		stopCarrier(old)
+	}
+	startCarrier(l, requestSync)
+}
+
+// ensureHostVxlan ensures the host-side VXLAN device exists with the requested VNI
+// and remote peer IP, is UP, and has its MTU configured (best-effort if larger than
+// underlay MTU minus VXLAN overhead).
+func ensureHostVxlan(name string, parentIndex int, peerIP net.IP, vni, requestedMTU, txqLen int) (netlink.Link, bool, error) {
+	existing, err := netlink.LinkByName(name)
+	if err == nil {
+		if vx, ok := existing.(*netlink.Vxlan); ok && vx.VxlanId == vni && vx.Group.Equal(peerIP) && vx.VtepDevIndex == parentIndex {
+			if err := netlink.LinkSetUp(vx); err != nil {
+				return nil, false, fmt.Errorf("failed to set existing vxlan %s up: %w", name, err)
+			}
+			return vx, false, nil
+		}
+		if err := netlink.LinkDel(existing); err != nil {
+			return nil, false, fmt.Errorf("failed to delete mismatched vxlan %s: %w", name, err)
+		}
+	}
+
+	vxlanconf := &netlink.Vxlan{
+		LinkAttrs: netlink.LinkAttrs{
+			Name:   name,
+			TxQLen: txqLen,
+		},
+		VxlanId:      vni,
+		VtepDevIndex: parentIndex,
+		Group:        peerIP,
+		Port:         4789,
+		Learning:     true,
+		L2miss:       true,
+		L3miss:       true,
+	}
+	if err := netlink.LinkAdd(vxlanconf); err != nil {
+		return nil, false, fmt.Errorf("failed to add vxlan %s: %w", name, err)
+	}
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to look up vxlan %s: %w", name, err)
+	}
+	if requestedMTU > 0 {
+		// The kernel caps a VXLAN device's MTU at the underlay MTU minus
+		// encapsulation overhead (~50B), so a large requested MTU may fail;
+		// keep the link up at its kernel default MTU when it does not fit.
+		if err := netlink.LinkSetMTU(link, requestedMTU); err != nil {
+			vxLanOvrlyLogger.Warnf("failed to set MTU %d on vxlan %s (keeping %d): %v", requestedMTU, name, link.Attrs().MTU, err)
+		} else if refreshed, err := netlink.LinkByName(name); err == nil {
+			link = refreshed
+		}
+	}
+	if err := netlink.LinkSetUp(link); err != nil {
+		_ = netlink.LinkDel(link)
+		return nil, false, fmt.Errorf("failed to set vxlan %s up: %w", name, err)
+	}
+	return link, true, nil
+}
+
+// ensureTCBidirectionalRedirect attaches clsact + matchall mirred egress redirect
+// filters in both directions between a and b.
+func ensureTCBidirectionalRedirect(a, b netlink.Link) error {
+	if err := ensureTCRedirect(a, b); err != nil {
+		return err
+	}
+	return ensureTCRedirect(b, a)
+}
+
+func htons(v uint16) uint16 {
+	return (v<<8)&0xff00 | (v>>8)&0x00ff
+}
+
+func ensureTCRedirect(src, dst netlink.Link) error {
+	qdisc := &netlink.GenericQdisc{
+		QdiscAttrs: netlink.QdiscAttrs{
+			LinkIndex: src.Attrs().Index,
+			Handle:    netlink.MakeHandle(0xffff, 0),
+			Parent:    netlink.HANDLE_CLSACT,
+		},
+		QdiscType: "clsact",
+	}
+	if err := netlink.QdiscReplace(qdisc); err != nil {
+		return fmt.Errorf("clsact qdisc on %s: %w", src.Attrs().Name, err)
+	}
+
+	// cls_matchall does not support in-place FilterReplace (returns EEXIST).
+	// Check existing ingress filters: keep if already redirecting to dst,
+	// otherwise delete stale filters and add the new one.
+	existing, err := netlink.FilterList(src, netlink.HANDLE_MIN_INGRESS)
+	if err == nil {
+		for _, f := range existing {
+			if ma, ok := f.(*netlink.MatchAll); ok && len(ma.Actions) == 1 {
+				if mir, ok := ma.Actions[0].(*netlink.MirredAction); ok &&
+					mir.MirredAction == netlink.TCA_EGRESS_REDIR &&
+					mir.Ifindex == dst.Attrs().Index {
+					return nil
+				}
+			}
+			_ = netlink.FilterDel(f)
+		}
+	}
+
+	filter := &netlink.MatchAll{
+		FilterAttrs: netlink.FilterAttrs{
+			LinkIndex: src.Attrs().Index,
+			Parent:    netlink.HANDLE_MIN_INGRESS,
+			Handle:    1,
+			Priority:  1,
+			Protocol:  htons(unix.ETH_P_ALL),
+		},
+		Actions: []netlink.Action{
+			&netlink.MirredAction{
+				ActionAttrs:  netlink.ActionAttrs{Action: netlink.TC_ACT_STOLEN},
+				MirredAction: netlink.TCA_EGRESS_REDIR,
+				Ifindex:      dst.Attrs().Index,
+			},
+		},
+	}
+	if err := netlink.FilterAdd(filter); err != nil {
+		return fmt.Errorf("matchall mirred filter %s -> %s: %w", src.Attrs().Name, dst.Attrs().Name, err)
+	}
+	return nil
+}
+
+// RemoveLink tears down a single registered VXLAN link (stops its carrier watcher
+// and deletes its host-side veth and vxlan interfaces).
+func RemoveLink(topoNs string, linkUID int64) {
+	key := linkKey{topoNs: topoNs, linkUID: linkUID}
+	activeLinks.mu.Lock()
+	l, ok := activeLinks.links[key]
+	if ok {
+		delete(activeLinks.links, key)
+	}
+	activeLinks.mu.Unlock()
+	if !ok {
+		return
+	}
+	stopCarrier(l)
+	deleteHostLink(l.HostVethName)
+	deleteHostLink(l.HostVxName)
+}
+
+// DeletePodLinks stops carrier watchers and deletes host-side interfaces for all
+// registered VXLAN links belonging to (topoNs, podName).
+func DeletePodLinks(topoNs, podName string) {
+	var removed []*Link
+	activeLinks.mu.Lock()
+	for k, l := range activeLinks.links {
+		if l.TopoNs == topoNs && l.PodName == podName {
+			removed = append(removed, l)
+			delete(activeLinks.links, k)
+		}
+	}
+	activeLinks.mu.Unlock()
+
+	for _, l := range removed {
+		stopCarrier(l)
+		deleteHostLink(l.HostVethName)
+		deleteHostLink(l.HostVxName)
+	}
+}
+
+// CleanupRemovedPodLinks removes any registered VXLAN links for (topoNs, podName, netNS)
+// whose LinkUID is not in desiredUIDs.
+func CleanupRemovedPodLinks(topoNs, podName, netNS string, desiredUIDs map[int64]bool) {
+	var removed []*Link
+	activeLinks.mu.Lock()
+	for k, l := range activeLinks.links {
+		if l.TopoNs == topoNs && l.PodName == podName && l.NetNS == netNS && !desiredUIDs[l.LinkUID] {
+			removed = append(removed, l)
+			delete(activeLinks.links, k)
+		}
+	}
+	activeLinks.mu.Unlock()
+
+	for _, l := range removed {
+		vxLanOvrlyLogger.Infof("Removing hot-deleted VXLAN link (UID %d, pod %s, intf %s)", l.LinkUID, l.PodName, l.IntfName)
+		stopCarrier(l)
+		deleteHostLink(l.HostVethName)
+		deleteHostLink(l.HostVxName)
+	}
+}
+
+func deleteHostLink(name string) {
+	if name == "" {
+		return
+	}
+	if l, err := netlink.LinkByName(name); err == nil {
+		_ = netlink.LinkDel(l)
+	}
+}
+
+// CreateOrUpdate creates or updates a legacy bare VXLAN interface on the node
+// for the Remote.Update RPC.
+func CreateOrUpdate(v *mpb.RemotePod) (bool, error) {
+	parentIF, err := resolveParentIF(v.NodeIntf)
+	if err != nil {
+		return false, err
 	}
 
 	var ipNet *net.IPNet
@@ -57,73 +568,49 @@ func CreateOrUpdate(v *mpb.RemotePod) (bool, error) {
 	}
 
 	vxlan := VxLan{
-		ParentIF: srcIntf,
+		ParentIF: parentIF.Attrs().Name,
 		IPAddr:   net.ParseIP(v.PeerVtep),
 		ID:       int(v.Vni),
 	}
-	vxLanOvrlyLogger.Infof("Created vxlan struct %+v", vxlan)
 
-	// Try to read interface attributes from netlink
 	link := getLinkFromNS(v.NetNs, v.IntfName)
-	vxLanOvrlyLogger.Infof("Retrieved %s link from %s Netns: %+v", v.IntfName, v.NetNs, link)
-
-	// Check if interface already exists
 	vxlanLink, ok := link.(*netlink.Vxlan)
-	vxLanOvrlyLogger.Infof("Is link %+v a VXLAN?: %s", vxlanLink, strconv.FormatBool(ok))
 	created := false
-	if ok { // the link we've found is a vxlan link
-
-		if !(vxlanLink.VxlanId == vxlan.ID && vxlanLink.Group.Equal(vxlan.IPAddr)) { // If Vxlan attrs are different
-
-			// We remove the existing link and add a new one
-			vxLanOvrlyLogger.Infof("Vxlan attrs are different: %d!=%d or %v!=%v", vxlanLink.VxlanId, vxlan.ID, vxlanLink.Group, vxlan.IPAddr)
+	if ok {
+		if !(vxlanLink.VxlanId == vxlan.ID && vxlanLink.Group.Equal(vxlan.IPAddr)) {
 			if err = removeLink(v.NetNs, v.IntfName); err != nil {
 				return false, fmt.Errorf(" MESHNETD: Error when removing an old Vxlan interface: %s", err)
 			}
-
 			if err = makeVxLan(v.NetNs, v.IntfName, ipNet, vxlan); err != nil {
-				if strings.Contains(err.Error(), "file exists") {
-					vxLanOvrlyLogger.Infof(" MESHNETD: Error when creating a Vxlan interface, file exists")
-				} else {
-					return false, fmt.Errorf(" MESHNETD: Error when re-creating a Vxlan interface: %s", err)
-				}
-			} else {
-				created = true
+				return false, fmt.Errorf(" MESHNETD: Error when re-creating a Vxlan interface: %s", err)
 			}
-		} // If Vxlan attrs are the same, do nothing
-
-	} else { // the link we've found isn't a vxlan or doesn't exist
-
-		vxLanOvrlyLogger.Infof("Link %+v we've found isn't a vxlan or doesn't exist", link)
-		// If link exists but wasn't matched as vxlan, we need to delete it
+			created = true
+		}
+	} else {
 		if link != nil {
-			vxLanOvrlyLogger.Infof("Attempting to remove link %s from %s", v.IntfName, v.NetNs)
 			if err = removeLink(v.NetNs, v.IntfName); err != nil {
 				return false, fmt.Errorf(" MESHNETD: Error when removing an old non-Vxlan interface: %s", err)
 			}
 		}
-
-		// Then we simply create a new one
-		vxLanOvrlyLogger.Infof("Creating a VXLAN link: %v; inside the pod: %s in %s", vxlan, v.IntfName, v.NetNs)
 		if err = makeVxLan(v.NetNs, v.IntfName, ipNet, vxlan); err != nil {
-			vxLanOvrlyLogger.Errorf(" MESHNETD: Error when creating a new Vxlan interface: %s", err)
 			return false, err
 		}
 		created = true
 	}
 
-	// Tune txqueuelen inside the container netns (configurable via LINK_TXQUEUELEN)
-	if podNs, err := ns.GetNS(v.NetNs); err == nil {
-		_ = podNs.Do(func(_ ns.NetNS) error {
-			if link, err := netlink.LinkByName(v.IntfName); err == nil {
-				txqLen := wireutil.GetLinkTxQLen()
-				if err := netlink.LinkSetTxQLen(link, txqLen); err != nil {
-					vxLanOvrlyLogger.Warnf("failed to set txqueuelen %d on %s inside %s: %v", txqLen, v.IntfName, v.NetNs, err)
+	if created {
+		if podNs, err := ns.GetNS(v.NetNs); err == nil {
+			_ = podNs.Do(func(_ ns.NetNS) error {
+				if link, err := netlink.LinkByName(v.IntfName); err == nil {
+					txqLen := wireutil.GetLinkTxQLen()
+					if err := netlink.LinkSetTxQLen(link, txqLen); err != nil {
+						vxLanOvrlyLogger.Warnf("failed to set txqueuelen %d on %s inside %s: %v", txqLen, v.IntfName, v.NetNs, err)
+					}
 				}
-			}
-			return nil
-		})
-		podNs.Close()
+				return nil
+			})
+			podNs.Close()
+		}
 	}
 
 	return created, nil
@@ -218,13 +705,11 @@ func removeLink(nsName, linkName string) error {
 
 // getLinkFromNS retrieves netlink.Link from NetNS
 func getLinkFromNS(nsName string, linkName string) netlink.Link {
-	// If namespace doesn't exist, do nothing and return empty result
 	vethNs, err := ns.GetNS(nsName)
 	if err != nil {
 		return nil
 	}
 	defer vethNs.Close()
-	// We can ignore the error returned here as we will create that interface instead
 	var result netlink.Link
 	err = vethNs.Do(func(_ ns.NetNS) error {
 		var err error
@@ -238,9 +723,8 @@ func getLinkFromNS(nsName string, linkName string) netlink.Link {
 	return result
 }
 
-// Uses netlink to query the IP and LinkName of the interface with default route
+// getSource uses netlink to query the IP and LinkName of the interface with default route.
 func getSource() (string, string, error) {
-	// Looking up a default route to get the intf and IP for vxlan
 	r, err := netlink.RouteGet(net.IPv4(1, 1, 1, 1))
 	if (err != nil) && len(r) < 1 {
 		return "", "", fmt.Errorf(" MESHNETD: Error getting default route: %s\n%+v", err, r)
