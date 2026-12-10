@@ -14,6 +14,7 @@ import (
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
 
+	"github.com/openconfig/kne/third_party/meshnet/daemon/carrier"
 	mpb "github.com/openconfig/kne/third_party/meshnet/daemon/proto/meshnet/v1beta1"
 	"github.com/openconfig/kne/third_party/meshnet/utils/wireutil"
 )
@@ -61,7 +62,7 @@ type Link struct {
 	HostVxName   string
 
 	mu      sync.Mutex
-	carrier *carrierPusher
+	carrier *carrier.Pusher
 }
 
 type linkRegistry struct {

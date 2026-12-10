@@ -84,7 +84,7 @@ func resetCarrierTestState(t *testing.T) {
 		for _, l := range stopped {
 			stopCarrier(l)
 		}
-		activePushers.Wait()
+		carriers.Wait()
 
 		sendWireCarrier = origSend
 		setHostVethCarrier = origSet
@@ -190,7 +190,7 @@ func TestCarrierPusherStopsOnUnimplemented(t *testing.T) {
 
 	_ = sender.next(t)
 	select {
-	case <-l.carrierPusher().done:
+	case <-l.carrierPusher().Done():
 	case <-time.After(2 * time.Second):
 		t.Fatal("carrierPusher did not exit after codes.Unimplemented")
 	}
@@ -299,8 +299,8 @@ func TestSharedNSWatch(t *testing.T) {
 	mu.Unlock()
 
 	RemoveLink("topo", 2)
-	<-l1.carrierPusher().done
-	<-l2.carrierPusher().done
+	<-l1.carrierPusher().Done()
+	<-l2.carrierPusher().Done()
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()

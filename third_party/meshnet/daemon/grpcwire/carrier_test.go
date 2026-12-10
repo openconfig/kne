@@ -114,7 +114,7 @@ func setupCarrierTest(t *testing.T) (*fakeSender, *fakeWatcher) {
 	watchAdminState = watcher.watch
 	carrierInitialBackoff, carrierMaxBackoff = time.Millisecond, 10*time.Millisecond
 	wires = &wireMap{wires: map[linkKey]*GRPCWire{}, handles: map[int64]*os.File{}}
-	carriers = &carrierRegistry{watches: map[string]*nsWatch{}}
+	carriers = newCarrierRegistry()
 	t.Cleanup(func() {
 		sendWireCarrier, watchAdminState, setTAPCarrier = oldSend, oldWatch, oldSet
 		carrierInitialBackoff, carrierMaxBackoff = oldInitial, oldMax
@@ -130,7 +130,7 @@ func stopAndWait(t *testing.T, w *GRPCWire) {
 	stopCarrier(w)
 	if p := w.carrierPusher(); p != nil {
 		select {
-		case <-p.done:
+		case <-p.Done():
 		case <-time.After(5 * time.Second):
 			t.Errorf("carrier pusher for link %d did not stop", w.UID)
 		}

@@ -258,7 +258,7 @@ func TestReconcilePodLinksNetNS(t *testing.T) {
 	for _, l := range oldLinks {
 		stopCarrier(l)
 		if p := l.carrierPusher(); p != nil {
-			<-p.done
+			<-p.Done()
 		}
 	}
 
