@@ -526,9 +526,18 @@ func (m *Meshnet) GRPCWireDownRemote(ctx context.Context, wireDef *mpb.WireDef) 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// SetWireCarrier sets the carrier of the local end of a grpc-wire to the admin state of the peer's end.
+// SetWireCarrier sets the carrier of the local end of a cross-node link (gRPC wire
+// when WireIfId > 0, VXLAN when WireIfId == 0) to the admin state of the peer's end.
 func (m *Meshnet) SetWireCarrier(ctx context.Context, req *mpb.WireCarrier) (*mpb.BoolResponse, error) {
-	applied, err := grpcwire.SetWireCarrier(req)
+	var (
+		applied bool
+		err     error
+	)
+	if req.GetWireIfId() == 0 {
+		applied, err = vxlan.SetWireCarrier(req)
+	} else {
+		applied, err = grpcwire.SetWireCarrier(req)
+	}
 	if err != nil {
 		mnetdLogger.Errorf("SetWireCarrier for wire id %d (link %d) failed: %v", req.GetWireIfId(), req.GetLinkUid(), err)
 		return &mpb.BoolResponse{Response: false}, err

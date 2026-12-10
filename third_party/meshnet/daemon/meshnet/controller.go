@@ -28,9 +28,6 @@ import (
 	topologyclientv1 "github.com/openconfig/kne/third_party/meshnet/api/clientset/v1beta1"
 )
 
-// vxlanCarrierWarning logs once that VXLAN links do not propagate link state.
-var vxlanCarrierWarning sync.Once
-
 // isNetNSValid returns true if the netns path exists on the host filesystem.
 func isNetNSValid(netNS string) bool {
 	if netNS == "" {
@@ -167,6 +164,9 @@ func (m *Meshnet) cleanupRemovedPodLinks(ctx context.Context, topo *unstructured
 		desiredUIDs[l.LinkUID] = true
 	}
 
+	// Clean up removed VXLAN links
+	vxlan.CleanupRemovedPodLinks(topo.GetNamespace(), topo.GetName(), netNS, desiredUIDs)
+
 	// Clean up removed gRPC wires
 	existingWires, _ := grpcwire.GetWiresByPod(topo.GetNamespace(), topo.GetName())
 	for _, wire := range existingWires {
@@ -218,6 +218,7 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 			mnetdLogger.Warnf("ReconcilePodLinks: local pod %s has stale netns path %s; clearing active status", topo.GetName(), currentNetNS)
 			_ = m.CleanupPodLinks(ctx, topo)
 			_ = grpcwire.DeletePodWires(topo.GetNamespace(), topo.GetName())
+			vxlan.DeletePodLinks(topo.GetNamespace(), topo.GetName())
 			_ = m.clearPodAliveStatus(ctx, topo)
 			return nil
 		}
@@ -251,6 +252,7 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 	grpcBatches := make(map[string]*grpcPeerBatch)
 
 	sameNodeLinks := make([]wireutil.PodLinkConfig, 0, len(links))
+	var vxlanLinks []vxlan.LinkSpec
 	for _, link := range links {
 		peerTopo, ok := peerCache[link.PeerPodName]
 		if !ok {
@@ -273,11 +275,12 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 		link.MTU = wireutil.LinkMTU(link.MTU, peerLinkMTU(peerTopo, link.LinkUID))
 		if peerSrcIP == srcIP || (m.nodeIP == "" && srcIP == "") {
 			if peerNetNS != "" {
-				// Transition check: If moving from gRPC to same-node veth, clean up any existing gRPC wire
+				// Transition check: If moving from gRPC or VXLAN to same-node veth, clean up any existing cross-node link
 				if wire, ok := grpcwire.GetWireByUID(netNS, int(link.LinkUID)); ok && wire != nil {
 					mnetdLogger.Infof("ReconcilePodLinks: link UID %d for pod %s moved to same node; tearing down old gRPC wire", link.LinkUID, topo.GetName())
 					_ = grpcwire.RemoveWireAcrosAll(wire, true)
 				}
+				vxlan.RemoveLink(link.KubeNs, link.LinkUID)
 
 				// If an interface with link.LocalIntf exists in netNS but is not a veth link (e.g. old TAP or VXLAN), remove it
 				if podNs, err := ns.GetNS(netNS); err == nil {
@@ -358,32 +361,18 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 					LocalPodIp:         link.PeerIP,
 				})
 			} else {
-				vxlanCarrierWarning.Do(func() {
-					mnetdLogger.Warnf("ReconcilePodLinks: cross-node links use VXLAN, so the carrier of a link will not follow the admin state of its peer; use INTER_NODE_LINK_TYPE=GRPC for link-state propagation")
+				vxlanLinks = append(vxlanLinks, vxlan.LinkSpec{
+					TopoNs:     link.KubeNs,
+					PodName:    topo.GetName(),
+					NetNS:      netNS,
+					IntfName:   link.LocalIntf,
+					IntfIP:     link.LocalIP,
+					PeerNodeIP: peerSrcIP,
+					VNI:        int(link.LinkUID + wireutil.NamespaceVNIOffset(link.KubeNs)),
+					LinkUID:    link.LinkUID,
+					MTU:        link.MTU,
+					NodeIntf:   os.Getenv("HOST_INTF"),
 				})
-				remotePod := &mpb.RemotePod{
-					NetNs:    netNS,
-					IntfName: link.LocalIntf,
-					IntfIp:   link.LocalIP,
-					PeerVtep: peerSrcIP,
-					Vni:      link.LinkUID + wireutil.NamespaceVNIOffset(link.KubeNs),
-					KubeNs:   link.KubeNs,
-				}
-				mnetdLogger.Infof("ReconcilePodLinks: configuring remote VXLAN link for pod %s interface %s (peer %s on VTEP %s, VNI %d)",
-					topo.GetName(), link.LocalIntf, link.PeerPodName, peerSrcIP, remotePod.Vni)
-				created, err := vxlan.CreateOrUpdate(remotePod)
-				if err != nil {
-					mnetdLogger.Errorf("ReconcilePodLinks: failed to create VXLAN for pod %s: %v", topo.GetName(), err)
-					return err
-				}
-				if created {
-					// The kernel caps the MTU of a vxlan device at the MTU of the
-					// node's interface less the encapsulation overhead, so a large
-					// MTU may not fit; keep the link up at its default MTU then.
-					if err := wireutil.SetLinkMTU(netNS, link.LocalIntf, link.MTU); err != nil {
-						mnetdLogger.Warnf("ReconcilePodLinks: failed to set MTU of VXLAN link for pod %s interface %s: %v", topo.GetName(), link.LocalIntf, err)
-					}
-				}
 			}
 		}
 	}
@@ -452,6 +441,13 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 		return errors.Join(batchErrs...)
 	}
 
+	if len(vxlanLinks) > 0 {
+		if err := vxlan.ReconcilePodLinks(topo.GetNamespace(), topo.GetName(), netNS, vxlanLinks); err != nil {
+			mnetdLogger.Errorf("ReconcilePodLinks: error configuring VXLAN links for pod %s: %v", topo.GetName(), err)
+			return err
+		}
+	}
+
 	if len(sameNodeLinks) > 0 {
 		mnetdLogger.Infof("ReconcilePodLinks: configuring %d active same-node links for pod %s (%s)", len(sameNodeLinks), topo.GetName(), netNS)
 		if err := wireutil.ConfigurePodLinks(netNS, sameNodeLinks); err != nil {
@@ -471,11 +467,19 @@ func (m *Meshnet) CleanupPodLinks(ctx context.Context, topo *unstructured.Unstru
 	if err != nil {
 		return err
 	}
+	vxlan.DeletePodLinks(topo.GetNamespace(), topo.GetName())
 	for _, link := range links {
 		localHostName, _ := wireutil.HostVethNames(link.KubeNs, link.PodName, link.PeerPodName, link.LinkUID)
 		if l, err := netlink.LinkByName(localHostName); err == nil {
 			mnetdLogger.Infof("CleanupPodLinks: removing lingering host veth %s for deleted pod %s", localHostName, topo.GetName())
 			_ = netlink.LinkDel(l)
+		}
+		vxhName, vxName := vxlan.HostIntfNames(link.KubeNs, link.PodName, link.LinkUID)
+		for _, hostName := range []string{vxhName, vxName} {
+			if l, err := netlink.LinkByName(hostName); err == nil {
+				mnetdLogger.Infof("CleanupPodLinks: removing lingering host VXLAN link %s for deleted pod %s", hostName, topo.GetName())
+				_ = netlink.LinkDel(l)
+			}
 		}
 	}
 	return nil
@@ -746,6 +750,9 @@ func (m *Meshnet) CleanupOrphanedHostVeths(ctx context.Context) error {
 			side0, side1 := wireutil.HostVethNames(l.KubeNs, l.PodName, l.PeerPodName, l.LinkUID)
 			validHostNames[side0] = true
 			validHostNames[side1] = true
+			vxhName, vxName := vxlan.HostIntfNames(l.KubeNs, l.PodName, l.LinkUID)
+			validHostNames[vxhName] = true
+			validHostNames[vxName] = true
 		}
 	}
 
@@ -756,8 +763,9 @@ func (m *Meshnet) CleanupOrphanedHostVeths(ctx context.Context) error {
 
 	for _, l := range hostLinks {
 		name := l.Attrs().Name
-		if strings.HasPrefix(name, "vnm-") && !validHostNames[name] {
-			mnetdLogger.Infof("CleanupOrphanedHostVeths: removing orphaned host veth %s (no matching Topology link)", name)
+		isManaged := strings.HasPrefix(name, "vnm-") || strings.HasPrefix(name, "vxh-") || strings.HasPrefix(name, "vx-")
+		if isManaged && !validHostNames[name] {
+			mnetdLogger.Infof("CleanupOrphanedHostVeths: removing orphaned host link %s (no matching Topology link)", name)
 			_ = netlink.LinkDel(l)
 		}
 	}
