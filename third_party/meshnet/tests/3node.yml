@@ -63,10 +63,20 @@ items:
       labels:
         test: 3node
     spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  test: 3node
+              topologyKey: kubernetes.io/hostname
       containers:
         - image: alpine
           name: pod
           command: ["/bin/sh", "-c", "sleep 2000000000000"]
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
   - apiVersion: v1
     kind: Pod
     metadata:
@@ -74,10 +84,20 @@ items:
       labels:
         test: 3node
     spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  test: 3node
+              topologyKey: kubernetes.io/hostname
       containers:
         - image: alpine
           name: pod
           command: ["/bin/sh", "-c", "sleep 2000000000000"]
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
   - apiVersion: v1
     kind: Pod
     metadata:
@@ -85,7 +105,17 @@ items:
       labels:
         test: 3node
     spec:
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  test: 3node
+              topologyKey: kubernetes.io/hostname
       containers:
         - image: alpine
           name: pod
           command: ["/bin/sh", "-c", "sleep 2000000000000"]
+          securityContext:
+            capabilities:
+              add: ["NET_ADMIN"]
