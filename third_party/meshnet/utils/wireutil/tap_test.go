@@ -296,3 +296,68 @@ func TestOpenOrCreateTAPFailureLeavesNoDevice(t *testing.T) {
 		t.Errorf("after retry: flags %#x lack IFF_UP", got)
 	}
 }
+
+// linkOperState returns the operational state of ifName inside netNS.
+func linkOperState(t *testing.T, netNS ns.NetNS, ifName string) netlink.LinkOperState {
+	t.Helper()
+	var state netlink.LinkOperState
+	if err := netNS.Do(func(ns.NetNS) error {
+		l, err := netlink.LinkByName(ifName)
+		if err != nil {
+			return err
+		}
+		state = l.Attrs().OperState
+		return nil
+	}); err != nil {
+		t.Fatalf("LinkByName(%q) failed: %v", ifName, err)
+	}
+	return state
+}
+
+// TestCreateOrAttachTAPOperStateUp checks that a new TAP reports operstate
+// "up" rather than "unknown", and keeps it when the peer reports that its end
+// is up and when the workload flaps the interface.
+func TestCreateOrAttachTAPOperStateUp(t *testing.T) {
+	if os.Getuid() != 0 {
+		t.Skip("Test requires root privileges. Run test with sudo")
+	}
+	netNS, err := testutils.NewNS()
+	if err != nil {
+		t.Fatalf("Failed to create netns: %v", err)
+	}
+	defer func() { _ = netNS.Close() }()
+
+	const ifName = "eth1"
+	tap, err := wireutil.CreateOrAttachTAP(netNS.Path(), ifName, "")
+	if err != nil {
+		t.Fatalf("CreateOrAttachTAP() failed: %v", err)
+	}
+	defer func() { _ = tap.Close() }()
+
+	wantUp := func(when string) {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			got := linkOperState(t, netNS, ifName)
+			if got == netlink.OperUp {
+				return
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("%s: operstate = %v, want %v", when, got, netlink.LinkOperState(netlink.OperUp))
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+	wantUp("after create")
+
+	// Simulate the peer reporting that its end is up.
+	if err := wireutil.SetTAPCarrier(tap, true); err != nil {
+		t.Fatalf("SetTAPCarrier(true) failed: %v", err)
+	}
+	wantUp("after SetTAPCarrier(true)")
+
+	// Simulate a NOS flapping the port while it boots.
+	setAdmin(t, netNS, ifName, false)
+	setAdmin(t, netNS, ifName, true)
+	wantUp("after admin down and up")
+}
