@@ -15,8 +15,10 @@
 package bridge
 
 import (
+	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -66,48 +68,189 @@ func observationFromFlags(flags uint32) LinkObservation {
 type netlinkLink struct {
 	ifName    string
 	index     int
+	cfg       linkWatchConfig
 	events    chan LinkObservation
 	done      chan struct{}
 	finished  chan struct{}
 	closeOnce sync.Once
 }
 
+// subscribeFunc subscribes to link updates, like
+// netlink.LinkSubscribeWithOptions.
+type subscribeFunc func(ch chan<- netlink.LinkUpdate, done <-chan struct{}, opts netlink.LinkSubscribeOptions) error
+
+// linkWatchConfig holds what tests replace in a netlinkLink.
+type linkWatchConfig struct {
+	subscribe subscribeFunc
+	// initialBackoff and maxBackoff bound the wait before resubscribing
+	// after a subscription ends.
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+}
+
+var defaultLinkWatchConfig = linkWatchConfig{
+	subscribe:      netlink.LinkSubscribeWithOptions,
+	initialBackoff: 100 * time.Millisecond,
+	maxBackoff:     5 * time.Second,
+}
+
 // NewNetlinkLink returns a Link for the named interface in the current network
 // namespace.
+//
+// The netlink subscription behind Events can end on its own, most often with
+// ENOBUFS when events arrive faster than they are read and the kernel drops
+// some. The link then subscribes again and publishes the current state of the
+// interface, so Events catches up with any change it missed.
 func NewNetlinkLink(ifName string) (Link, error) {
+	return newNetlinkLink(ifName, defaultLinkWatchConfig)
+}
+
+func newNetlinkLink(ifName string, cfg linkWatchConfig) (Link, error) {
 	l, err := netlink.LinkByName(ifName)
 	if err != nil {
 		return nil, fmt.Errorf("interface %s not found: %w", ifName, err)
 	}
-	updates := make(chan netlink.LinkUpdate, 64)
-	done := make(chan struct{})
-	if err := netlink.LinkSubscribeWithOptions(updates, done, netlink.LinkSubscribeOptions{
-		ErrorCallback: func(err error) {
-			klog.V(1).Infof("Link subscription error for %s: %v", ifName, err)
-		},
-	}); err != nil {
-		close(done)
-		return nil, fmt.Errorf("failed to subscribe to link updates for %s: %w", ifName, err)
-	}
 	nl := &netlinkLink{
 		ifName:   ifName,
 		index:    l.Attrs().Index,
+		cfg:      cfg,
 		events:   make(chan LinkObservation, 1),
-		done:     done,
+		done:     make(chan struct{}),
 		finished: make(chan struct{}),
 	}
-	go nl.watch(updates)
+	sub, err := nl.subscribe(false)
+	if err != nil {
+		return nil, err
+	}
+	go nl.watch(sub)
 	return nl, nil
 }
 
-func (l *netlinkLink) watch(updates <-chan netlink.LinkUpdate) {
+// linkSubscription is one netlink link subscription.
+type linkSubscription struct {
+	updates chan netlink.LinkUpdate
+	done    chan struct{}
+	once    sync.Once
+
+	mu      sync.Mutex
+	lastErr error
+}
+
+// subscribe subscribes to link updates. If listExisting is set, the
+// subscription starts with the current state of every interface.
+//
+// The subscription socket is created in the network namespace of the calling
+// thread. Resubscribing runs on whichever thread the watch goroutine is on,
+// which is fine because a bridge process lives in a single namespace. Passing
+// a namespace handle instead would make netlink call setns, which needs
+// CAP_SYS_ADMIN.
+func (l *netlinkLink) subscribe(listExisting bool) (*linkSubscription, error) {
+	s := &linkSubscription{
+		updates: make(chan netlink.LinkUpdate, 64),
+		done:    make(chan struct{}),
+	}
+	if err := l.cfg.subscribe(s.updates, s.done, netlink.LinkSubscribeOptions{
+		ListExisting: listExisting,
+		ErrorCallback: func(err error) {
+			klog.V(1).Infof("Link subscription error for %s: %v", l.ifName, err)
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			select {
+			case <-s.done:
+				// Closing the socket makes the next receive fail. Keep
+				// the error that ended the subscription instead.
+				return
+			default:
+			}
+			s.lastErr = err
+			// An interface changed during the listing, which may then
+			// have left it out. Subscribe again for a complete listing.
+			if errors.Is(err, netlink.ErrDumpInterrupted) {
+				s.close()
+			}
+		},
+	}); err != nil {
+		s.close()
+		return nil, fmt.Errorf("failed to subscribe to link updates for %s: %w", l.ifName, err)
+	}
+	return s, nil
+}
+
+// close releases the subscription's socket. It may be called more than once.
+func (s *linkSubscription) close() {
+	s.once.Do(func() { close(s.done) })
+}
+
+// err returns the last error reported by the subscription.
+func (s *linkSubscription) err() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.lastErr
+}
+
+// watch publishes the state of the interface from sub, and from the
+// subscriptions that replace it, until Close is called.
+func (l *netlinkLink) watch(sub *linkSubscription) {
 	defer close(l.finished)
 	defer close(l.events)
-	for u := range updates {
-		if int(u.Index) != l.index || u.Header.Type == unix.RTM_DELLINK {
-			continue
+	backoff := l.cfg.initialBackoff
+	for {
+		start := time.Now()
+		l.consume(sub.updates)
+		sub.close()
+		// netlink sends updates without watching done, so drain them
+		// until it notices the closed socket and closes the channel.
+		// Otherwise a send blocked on a full channel leaks its goroutine.
+		for range sub.updates {
 		}
-		publishLatest(l.events, observationFromFlags(u.Flags))
+		select {
+		case <-l.done:
+			return
+		default:
+		}
+		if time.Since(start) > l.cfg.maxBackoff {
+			backoff = l.cfg.initialBackoff
+		}
+		klog.Warningf("Link subscription for %s ended (%v); resubscribing to catch up on link state", l.ifName, sub.err())
+		for {
+			select {
+			case <-l.done:
+				return
+			case <-time.After(backoff):
+			}
+			backoff = min(backoff*2, l.cfg.maxBackoff)
+			next, err := l.subscribe(true)
+			if err == nil {
+				sub = next
+				break
+			}
+			klog.Warningf("Resubscribing to link updates for %s failed, retrying in %v: %v", l.ifName, backoff, err)
+		}
+	}
+}
+
+// consume publishes the state of the interface from updates until updates is
+// closed or Close is called. Once Close is called, nothing more is published.
+func (l *netlinkLink) consume(updates <-chan netlink.LinkUpdate) {
+	for {
+		// select picks among ready cases at random, so check done first.
+		select {
+		case <-l.done:
+			return
+		default:
+		}
+		select {
+		case <-l.done:
+			return
+		case u, ok := <-updates:
+			if !ok {
+				return
+			}
+			if int(u.Index) != l.index || u.Header.Type == unix.RTM_DELLINK {
+				continue
+			}
+			publishLatest(l.events, observationFromFlags(u.Flags))
+		}
 	}
 }
 
