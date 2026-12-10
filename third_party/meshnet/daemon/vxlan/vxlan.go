@@ -424,10 +424,6 @@ func ensureTCBidirectionalRedirect(a, b netlink.Link) error {
 	return ensureTCRedirect(b, a)
 }
 
-func htons(v uint16) uint16 {
-	return (v<<8)&0xff00 | (v>>8)&0x00ff
-}
-
 func ensureTCRedirect(src, dst netlink.Link) error {
 	qdisc := &netlink.GenericQdisc{
 		QdiscAttrs: netlink.QdiscAttrs{
@@ -464,7 +460,7 @@ func ensureTCRedirect(src, dst netlink.Link) error {
 			Parent:    netlink.HANDLE_MIN_INGRESS,
 			Handle:    1,
 			Priority:  1,
-			Protocol:  htons(unix.ETH_P_ALL),
+			Protocol:  unix.ETH_P_ALL,
 		},
 		Actions: []netlink.Action{
 			&netlink.MirredAction{

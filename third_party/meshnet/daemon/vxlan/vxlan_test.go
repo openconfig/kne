@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/containernetworking/plugins/pkg/ns"
 	"github.com/vishvananda/netlink"
@@ -289,5 +290,150 @@ func TestReconcilePodLinksNetNS(t *testing.T) {
 	}
 	if _, err := netlink.LinkByName(vx1); err == nil {
 		t.Fatalf("host vxlan %s still exists after DeletePodLinks", vx1)
+	}
+}
+
+// TestReconcilePodLinksDataPlaneNetNS verifies end-to-end packet forwarding
+// across two simulated host netnses connected by an underlay veth, each
+// plumbing a pod via ReconcilePodLinks (veth + tc mirred + host vxlan).
+func TestReconcilePodLinksDataPlaneNetNS(t *testing.T) {
+	h1Path := createTempNetNS(t, "h1")
+	h2Path := createTempNetNS(t, "h2")
+	p1Path := createTempNetNS(t, "p1")
+	p2Path := createTempNetNS(t, "p2")
+	resetCarrierTestState(t)
+
+	sendWireCarrier = newFakeCarrierSender(nil).send
+
+	h1NS, err := ns.GetNS(h1Path)
+	if err != nil {
+		t.Fatalf("open h1: %v", err)
+	}
+	defer h1NS.Close()
+	h2NS, err := ns.GetNS(h2Path)
+	if err != nil {
+		t.Fatalf("open h2: %v", err)
+	}
+	defer h2NS.Close()
+	p1NS, err := ns.GetNS(p1Path)
+	if err != nil {
+		t.Fatalf("open p1: %v", err)
+	}
+	defer p1NS.Close()
+	p2NS, err := ns.GetNS(p2Path)
+	if err != nil {
+		t.Fatalf("open p2: %v", err)
+	}
+	defer p2NS.Close()
+
+	// Create underlay veth u1 (in h1: 10.30.0.1/24) <-> u2 (in h2: 10.30.0.2/24).
+	if err := h1NS.Do(func(_ ns.NetNS) error {
+		veth := &netlink.Veth{
+			LinkAttrs:     netlink.LinkAttrs{Name: "u1"},
+			PeerName:      "u2",
+			PeerNamespace: netlink.NsFd(h2NS.Fd()),
+		}
+		if err := netlink.LinkAdd(veth); err != nil {
+			return err
+		}
+		u1, err := netlink.LinkByName("u1")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(u1); err != nil {
+			return err
+		}
+		addr, _ := netlink.ParseAddr("10.30.0.1/24")
+		return netlink.AddrAdd(u1, addr)
+	}); err != nil {
+		t.Fatalf("setup u1: %v", err)
+	}
+	if err := h2NS.Do(func(_ ns.NetNS) error {
+		u2, err := netlink.LinkByName("u2")
+		if err != nil {
+			return err
+		}
+		if err := netlink.LinkSetUp(u2); err != nil {
+			return err
+		}
+		addr, _ := netlink.ParseAddr("10.30.0.2/24")
+		return netlink.AddrAdd(u2, addr)
+	}); err != nil {
+		t.Fatalf("setup u2: %v", err)
+	}
+
+	// Plumb p1 on h1 and p2 on h2 via ReconcilePodLinks.
+	if err := h1NS.Do(func(_ ns.NetNS) error {
+		return ReconcilePodLinks("dp", "p1", p1Path, []LinkSpec{{
+			TopoNs:     "dp",
+			PodName:    "p1",
+			NetNS:      p1Path,
+			IntfName:   "eth1",
+			IntfIP:     "192.168.55.1/24",
+			PeerNodeIP: "10.30.0.2",
+			VNI:        555,
+			LinkUID:    1,
+			NodeIntf:   "u1",
+		}})
+	}); err != nil {
+		t.Fatalf("ReconcilePodLinks(p1): %v", err)
+	}
+	if err := h2NS.Do(func(_ ns.NetNS) error {
+		return ReconcilePodLinks("dp", "p2", p2Path, []LinkSpec{{
+			TopoNs:     "dp",
+			PodName:    "p2",
+			NetNS:      p2Path,
+			IntfName:   "eth1",
+			IntfIP:     "192.168.55.2/24",
+			PeerNodeIP: "10.30.0.1",
+			VNI:        555,
+			LinkUID:    2,
+			NodeIntf:   "u2",
+		}})
+	}); err != nil {
+		t.Fatalf("ReconcilePodLinks(p2): %v", err)
+	}
+
+	// Listen on UDP in p2 and send from p1 across the VXLAN tunnel.
+	recvCh := make(chan string, 1)
+	errCh := make(chan error, 1)
+	readyCh := make(chan struct{})
+	go func() {
+		errCh <- p2NS.Do(func(_ ns.NetNS) error {
+			conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.ParseIP("192.168.55.2"), Port: 9999})
+			if err != nil {
+				return err
+			}
+			defer conn.Close()
+			close(readyCh)
+			_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+			buf := make([]byte, 64)
+			n, _, err := conn.ReadFromUDP(buf)
+			if err != nil {
+				return err
+			}
+			recvCh <- string(buf[:n])
+			return nil
+		})
+	}()
+	<-readyCh
+
+	if err := p1NS.Do(func(_ ns.NetNS) error {
+		conn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("192.168.55.1")}, &net.UDPAddr{IP: net.ParseIP("192.168.55.2"), Port: 9999})
+		if err != nil {
+			return err
+		}
+		defer conn.Close()
+		_, err = conn.Write([]byte("hello-vxlan"))
+		return err
+	}); err != nil {
+		t.Fatalf("send UDP from p1: %v", err)
+	}
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("receive UDP in p2 across VXLAN failed: %v", err)
+	}
+	if got := <-recvCh; got != "hello-vxlan" {
+		t.Fatalf("received payload = %q, want %q", got, "hello-vxlan")
 	}
 }
