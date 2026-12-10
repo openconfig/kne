@@ -98,6 +98,13 @@ func OpenOrCreateTAPWithMTU(podNsPath string, ifName string, ipCIDR string, mtu 
 				}
 			}
 
+			// A TAP reports operstate "unknown" until its carrier first changes,
+			// and a NOS that reads operstate (e.g. cdnos) keeps such a port down.
+			// Cycle carrier once so that the kernel settles operstate to "up".
+			if err := cycleCarrier(fd); err != nil {
+				log.Warnf("CreateOrAttachTAP: failed to settle operstate of %s in netns %s: %v", ifName, podNsPath, err)
+			}
+
 			if err := netlink.LinkSetUp(link); err != nil {
 				unix.Close(fd)
 				return fmt.Errorf("failed to set %s UP in netns %s: %w", ifName, podNsPath, err)
@@ -142,6 +149,17 @@ func OpenOrCreateTAPWithMTU(podNsPath string, ifName string, ipCIDR string, mtu 
 	}
 
 	return tapFile, created, nil
+}
+
+// cycleCarrier turns the carrier of the TAP device behind fd off and on again.
+// It requires Linux 5.0 or later.
+func cycleCarrier(fd int) error {
+	for _, carrier := range []int32{0, 1} {
+		if _, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(fd), uintptr(unix.TUNSETCARRIER), uintptr(unsafe.Pointer(&carrier))); errno != 0 {
+			return fmt.Errorf("TUNSETCARRIER(%d) failed: %w", carrier, errno)
+		}
+	}
+	return nil
 }
 
 // SetTAPCarrier sets the carrier (IFF_LOWER_UP) of the TAP device behind f.
