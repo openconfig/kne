@@ -59,11 +59,11 @@ func startCarrier(l *Link, requestSync bool) {
 		return
 	}
 	l.mu.Lock()
-	if l.carrier != nil {
+	if l.carrier != nil || l.carrierStopped {
 		l.mu.Unlock()
 		return
 	}
-	ep := carrier.Endpoint{
+	p := carriers.NewPusher(carrier.Endpoint{
 		NetNS:    l.NetNS,
 		PodName:  l.PodName,
 		IntfName: l.IntfName,
@@ -79,25 +79,22 @@ func startCarrier(l *Link, requestSync bool) {
 				RequestSync: reqSync,
 			}, l.PeerNodeIP, true
 		},
-	}
-	l.mu.Unlock()
-
-	p := carriers.Start(ep, requestSync)
-	l.mu.Lock()
-	if l.carrier != nil {
-		l.mu.Unlock()
-		carriers.Stop(p)
-		return
-	}
+	})
 	l.carrier = p
 	l.mu.Unlock()
+
+	carriers.Run(p, requestSync)
 }
 
 func stopCarrier(l *Link) {
 	if l == nil {
 		return
 	}
-	carriers.Stop(l.carrierPusher())
+	l.mu.Lock()
+	l.carrierStopped = true
+	p := l.carrier
+	l.mu.Unlock()
+	carriers.Stop(p)
 }
 
 // SetWireCarrier applies the admin state of the peer's end of a VXLAN link by

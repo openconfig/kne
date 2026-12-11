@@ -164,13 +164,26 @@ func TestReconcilePodLinksNetNS(t *testing.T) {
 		t.Fatalf("ReconcilePodLinks failed: %v", err)
 	}
 
-	// Verify host interfaces and tc filters exist.
+	// Verify host interfaces and bidirectional tc mirred filters exist.
 	vxh1, vx1 := HostIntfNames("topo1", "r1", 1)
-	if _, err := netlink.LinkByName(vxh1); err != nil {
+	vxh1Link, err := netlink.LinkByName(vxh1)
+	if err != nil {
 		t.Fatalf("host veth %s missing: %v", vxh1, err)
 	}
-	if _, err := netlink.LinkByName(vx1); err != nil {
+	vx1Link, err := netlink.LinkByName(vx1)
+	if err != nil {
 		t.Fatalf("host vxlan %s missing: %v", vx1, err)
+	}
+	for _, pair := range []struct {
+		src, dst netlink.Link
+	}{{vxh1Link, vx1Link}, {vx1Link, vxh1Link}} {
+		filters, err := listIngressFilters(pair.src)
+		if err != nil {
+			t.Fatalf("listIngressFilters(%s): %v", pair.src.Attrs().Name, err)
+		}
+		if len(filters) != 1 {
+			t.Fatalf("expected 1 ingress filter on %s, got %d", pair.src.Attrs().Name, len(filters))
+		}
 	}
 
 	// Helper to inspect eth1 flags inside podNSPath.
@@ -283,7 +296,22 @@ func TestReconcilePodLinksNetNS(t *testing.T) {
 		t.Fatalf("migrated vx1 Group = %v, want 10.20.0.3", got)
 	}
 
-	// 4. DeletePodLinks removes host veth and vxlan devices.
+	// 4. RemoveLink cleans up host veth and vxlan even on an activeLinks cache miss.
+	vxh2, vx2 := HostIntfNames("topo1", "r1", 2)
+	activeLinks.mu.Lock()
+	l2 := activeLinks.links[linkKey{topoNs: "topo1", linkUID: 2}]
+	delete(activeLinks.links, linkKey{topoNs: "topo1", linkUID: 2})
+	activeLinks.mu.Unlock()
+	stopCarrier(l2)
+	RemoveLink("topo1", "r1", 2)
+	if _, err := netlink.LinkByName(vxh2); err == nil {
+		t.Fatalf("host veth %s still exists after cache-miss RemoveLink", vxh2)
+	}
+	if _, err := netlink.LinkByName(vx2); err == nil {
+		t.Fatalf("host vxlan %s still exists after cache-miss RemoveLink", vx2)
+	}
+
+	// 5. DeletePodLinks removes remaining host veth and vxlan devices.
 	DeletePodLinks("topo1", "r1")
 	if _, err := netlink.LinkByName(vxh1); err == nil {
 		t.Fatalf("host veth %s still exists after DeletePodLinks", vxh1)
@@ -416,7 +444,11 @@ func TestReconcilePodLinksDataPlaneNetNS(t *testing.T) {
 			return nil
 		})
 	}()
-	<-readyCh
+	select {
+	case <-readyCh:
+	case err := <-errCh:
+		t.Fatalf("listener setup in p2 failed: %v", err)
+	}
 
 	if err := p1NS.Do(func(_ ns.NetNS) error {
 		conn, err := net.DialUDP("udp4", &net.UDPAddr{IP: net.ParseIP("192.168.55.1")}, &net.UDPAddr{IP: net.ParseIP("192.168.55.2"), Port: 9999})

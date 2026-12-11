@@ -3,13 +3,17 @@
 package vxlan
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"math/rand/v2"
 	"net"
+	"os"
+	"path/filepath"
 	"sync"
 
 	"github.com/containernetworking/plugins/pkg/ns"
+	"github.com/safchain/ethtool"
 	log "github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
@@ -19,7 +23,26 @@ import (
 	"github.com/openconfig/kne/third_party/meshnet/utils/wireutil"
 )
 
+const (
+	// HostVethPrefix is the interface-name prefix for host-side VXLAN veth ends.
+	HostVethPrefix = "mnvh-"
+	// HostVxlanPrefix is the interface-name prefix for host-side VXLAN devices.
+	HostVxlanPrefix = "mnvx-"
+)
+
 var vxLanOvrlyLogger = log.WithFields(log.Fields{"daemon": "meshnetd", "overlay": "vxLAN"})
+
+var txOffloadDisabledMap = map[string]bool{
+	"tx-checksum-ipv4":             false,
+	"tx-checksum-ipv6":             false,
+	"tx-checksum-ip-generic":       false,
+	"tx-tcp-segmentation":          false,
+	"tx-tcp6-segmentation":         false,
+	"tx-checksum-fcoe-crc":         false,
+	"tx-checksum-sctp":             false,
+	"tx-tcp-ecn-segmentation":      false,
+	"tx-tcp-mangleid-segmentation": false,
+}
 
 // VxLan represents the configuration for a VXLAN overlay interface.
 type VxLan struct {
@@ -61,8 +84,9 @@ type Link struct {
 	HostVethName string
 	HostVxName   string
 
-	mu      sync.Mutex
-	carrier *carrier.Pusher
+	mu             sync.Mutex
+	carrier        *carrier.Pusher
+	carrierStopped bool
 }
 
 type linkRegistry struct {
@@ -85,13 +109,31 @@ func InitLogger() {
 }
 
 // HostIntfNames computes deterministic host-netns interface names (<=15 chars) for
-// a pod's cross-node VXLAN link: the host end of the pod veth pair (vxh-...) and
-// the host VXLAN device (vx-...).
+// a pod's cross-node VXLAN link: the host end of the pod veth pair (mnvh-...) and
+// the host VXLAN device (mnvx-...).
 func HostIntfNames(kubeNs, podName string, linkUID int64) (hostVethName, hostVxName string) {
+	sum := hostLinkHash(kubeNs, podName, linkUID)
+	return fmt.Sprintf("%s%08x", HostVethPrefix, sum), fmt.Sprintf("%s%08x", HostVxlanPrefix, sum)
+}
+
+func tempPodVethName(kubeNs, podName string, linkUID int64) string {
+	return fmt.Sprintf("mnvp-%08x", hostLinkHash(kubeNs, podName, linkUID))
+}
+
+func hostLinkHash(kubeNs, podName string, linkUID int64) uint32 {
 	h := fnv.New32a()
 	fmt.Fprintf(h, "%s/%s/%d", kubeNs, podName, linkUID)
-	sum := h.Sum32()
-	return fmt.Sprintf("vxh-%08x", sum), fmt.Sprintf("vx-%08x", sum)
+	return h.Sum32()
+}
+
+// disableIPv6 disables IPv6 on a host-side transit interface (mnvh-* / mnvx-*)
+// before LinkSetUp so the host kernel does not assign fe80::/64 or emit
+// unsolicited ICMPv6 DAD/RS/MLDv2 frames into the pod or across the tunnel.
+func disableIPv6(devName string) {
+	path := filepath.Join("/proc/sys/net/ipv6/conf", devName, "disable_ipv6")
+	if err := os.WriteFile(path, []byte("1\n"), 0o644); err != nil && !os.IsNotExist(err) {
+		vxLanOvrlyLogger.Debugf("failed to disable IPv6 on host device %s: %v", devName, err)
+	}
 }
 
 func resolveParentIF(nodeIntf string) (netlink.Link, error) {
@@ -132,13 +174,13 @@ func resolveParentIF(nodeIntf string) (netlink.Link, error) {
 //
 // Each link is plumbed as:
 //
-//	[pod netns] ethX <--veth--> [host netns] vxh-<hash> <--tc mirred--> vx-<hash>
+//	[pod netns] ethX <--veth--> [host netns] mnvh-<hash> <--tc mirred--> mnvx-<hash>
 //
 // Already-registered links whose (NetNS, IntfName, PeerNodeIP, VNI) match are skipped
 // in O(1) with zero netns switches or netlink calls. New or updated links are batched
-// so the pod netns is entered at most twice (once to inspect, once to bring up newly
-// created interfaces). Already-existing pod interfaces are never forced admin-up,
-// preserving NOS admin-down state across reconciles and daemon restarts.
+// so the pod netns is entered at most twice (once to inspect, once to rename and bring
+// up newly created interfaces). Already-existing pod interfaces are never forced
+// admin-up, preserving NOS admin-down state across reconciles and daemon restarts.
 func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 	if len(specs) == 0 {
 		return nil
@@ -164,6 +206,49 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 		return nil
 	}
 
+	// Pre-validate all specs and resolve parent interfaces before mutating any links
+	// so invalid input cannot strand a partial batch.
+	type validatedSpec struct {
+		spec     LinkSpec
+		ipNet    *net.IPNet
+		peerIP   net.IP
+		parentIF netlink.Link
+	}
+	validated := make([]validatedSpec, 0, len(pending))
+	parentCache := make(map[string]netlink.Link)
+	for _, spec := range pending {
+		var ipNet *net.IPNet
+		if spec.IntfIP != "" {
+			ipAddr, ipSubnet, err := net.ParseCIDR(spec.IntfIP)
+			if err != nil {
+				return fmt.Errorf("error parsing CIDR %s for %s@%s: %w", spec.IntfIP, podName, spec.IntfName, err)
+			}
+			ipNet = &net.IPNet{IP: ipAddr, Mask: ipSubnet.Mask}
+		}
+
+		peerIP := net.ParseIP(spec.PeerNodeIP)
+		if peerIP == nil {
+			return fmt.Errorf("invalid peer VTEP IP %q for %s@%s", spec.PeerNodeIP, podName, spec.IntfName)
+		}
+
+		parentIF, ok := parentCache[spec.NodeIntf]
+		if !ok {
+			var err error
+			parentIF, err = resolveParentIF(spec.NodeIntf)
+			if err != nil {
+				return err
+			}
+			parentCache[spec.NodeIntf] = parentIF
+		}
+
+		validated = append(validated, validatedSpec{
+			spec:     spec,
+			ipNet:    ipNet,
+			peerIP:   peerIP,
+			parentIF: parentIF,
+		})
+	}
+
 	podNs, err := ns.GetNS(netNS)
 	if err != nil {
 		return fmt.Errorf("could not open netns %s: %w", netNS, err)
@@ -186,19 +271,20 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 	}
 
 	txqLen := wireutil.GetLinkTxQLen()
-	type newPodLink struct {
-		name  string
-		ipNet *net.IPNet
+	type pendingPodLink struct {
+		tempName  string
+		finalName string
+		ipNet     *net.IPNet
 	}
-	var newlyCreated []newPodLink
+	var toFinalize []pendingPodLink
 	var stalePodIntfs []string
 
 	// Identify any non-veth interfaces in podNs that need to be removed before
 	// creating the veth pair (e.g., migrating from bare vxlan or TAP).
-	for _, spec := range pending {
-		if typ, exists := existingPodLinks[spec.IntfName]; exists && typ != "veth" {
-			stalePodIntfs = append(stalePodIntfs, spec.IntfName)
-			delete(existingPodLinks, spec.IntfName)
+	for _, vs := range validated {
+		if typ, exists := existingPodLinks[vs.spec.IntfName]; exists && typ != "veth" {
+			stalePodIntfs = append(stalePodIntfs, vs.spec.IntfName)
+			delete(existingPodLinks, vs.spec.IntfName)
 		}
 	}
 	if len(stalePodIntfs) > 0 {
@@ -217,55 +303,42 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 		}
 	}
 
-	type readyEntry struct {
-		link        *Link
-		requestSync bool
-	}
-	var toRegister []readyEntry
+	var toRegister []*Link
 
-	for _, spec := range pending {
-		var ipNet *net.IPNet
-		if spec.IntfIP != "" {
-			ipAddr, ipSubnet, err := net.ParseCIDR(spec.IntfIP)
-			if err != nil {
-				return fmt.Errorf("error parsing CIDR %s for %s@%s: %w", spec.IntfIP, podName, spec.IntfName, err)
-			}
-			ipNet = &net.IPNet{IP: ipAddr, Mask: ipSubnet.Mask}
-		}
-
-		peerIP := net.ParseIP(spec.PeerNodeIP)
-		if peerIP == nil {
-			return fmt.Errorf("invalid peer VTEP IP %q for %s@%s", spec.PeerNodeIP, podName, spec.IntfName)
-		}
-
-		parentIF, err := resolveParentIF(spec.NodeIntf)
-		if err != nil {
-			return err
-		}
-
+	for _, vs := range validated {
+		spec := vs.spec
 		hostVethName, hostVxName := HostIntfNames(topoNs, podName, spec.LinkUID)
-		vxLink, vxCreated, err := ensureHostVxlan(hostVxName, parentIF.Attrs().Index, peerIP, spec.VNI, spec.MTU, txqLen)
+		tempName := tempPodVethName(topoNs, podName, spec.LinkUID)
+
+		vxLink, vxCreated, err := ensureHostVxlan(hostVxName, vs.parentIF.Attrs().Index, vs.peerIP, spec.VNI, spec.MTU, txqLen)
 		if err != nil {
 			return fmt.Errorf("ensuring host vxlan %s for %s@%s: %w", hostVxName, podName, spec.IntfName, err)
 		}
 
 		effectiveMTU := vxLink.Attrs().MTU
 
-		// Check whether the host veth + pod veth pair already exists (adoption after
-		// daemon restart or peer IP update).
+		// Check whether the host veth + pod veth pair already exists:
+		// - adopted: final IntfName is already in podNs with host veth present
+		//   (daemon restart or peer VTEP update; never force admin-up).
+		// - resumingTemp: an earlier partial batch created the veth with tempName
+		//   before failing; finish renaming/bringing it up inside podNs.Do.
 		vxhLink, vxhErr := netlink.LinkByName(hostVethName)
-		_, podHasVeth := existingPodLinks[spec.IntfName]
-		adopted := vxhErr == nil && vxhLink.Type() == "veth" && podHasVeth
+		_, podHasFinal := existingPodLinks[spec.IntfName]
+		_, podHasTemp := existingPodLinks[tempName]
+		adopted := vxhErr == nil && vxhLink.Type() == "veth" && podHasFinal
+		resumingTemp := !adopted && vxhErr == nil && vxhLink.Type() == "veth" && podHasTemp
 
-		if !adopted {
+		if !adopted && !resumingTemp {
 			// Clean up any half-plumbed leftover before creating the fresh pair.
 			if vxhErr == nil {
 				_ = netlink.LinkDel(vxhLink)
 			}
-			if podHasVeth {
+			if podHasFinal || podHasTemp {
 				_ = podNs.Do(func(_ ns.NetNS) error {
-					if l, err := netlink.LinkByName(spec.IntfName); err == nil {
-						return netlink.LinkDel(l)
+					for _, n := range []string{spec.IntfName, tempName} {
+						if l, err := netlink.LinkByName(n); err == nil {
+							_ = netlink.LinkDel(l)
+						}
 					}
 					return nil
 				})
@@ -277,20 +350,28 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 					MTU:    effectiveMTU,
 					TxQLen: txqLen,
 				},
-				PeerName:      spec.IntfName,
+				PeerName:      tempName,
 				PeerNamespace: netlink.NsFd(podNs.Fd()),
+				PeerTxQLen:    txqLen,
 			}
 			if err := netlink.LinkAdd(veth); err != nil {
-				return fmt.Errorf("failed to create veth pair %s <-> %s in %s: %w", hostVethName, spec.IntfName, netNS, err)
+				return fmt.Errorf("failed to create veth pair %s <-> %s in %s: %w", hostVethName, tempName, netNS, err)
 			}
 			vxhLink, err = netlink.LinkByName(hostVethName)
 			if err != nil {
 				return fmt.Errorf("failed to look up host veth %s: %w", hostVethName, err)
 			}
+			disableIPv6(hostVethName)
 			if err := netlink.LinkSetUp(vxhLink); err != nil {
 				return fmt.Errorf("failed to set host veth %s up: %w", hostVethName, err)
 			}
-			newlyCreated = append(newlyCreated, newPodLink{name: spec.IntfName, ipNet: ipNet})
+			toFinalize = append(toFinalize, pendingPodLink{tempName: tempName, finalName: spec.IntfName, ipNet: vs.ipNet})
+		} else if resumingTemp {
+			disableIPv6(hostVethName)
+			if err := netlink.LinkSetUp(vxhLink); err != nil {
+				return fmt.Errorf("failed to set resumed host veth %s up: %w", hostVethName, err)
+			}
+			toFinalize = append(toFinalize, pendingPodLink{tempName: tempName, finalName: spec.IntfName, ipNet: vs.ipNet})
 		}
 
 		// Ensure bidirectional tc mirred redirect between hostVethName and hostVxName.
@@ -301,7 +382,7 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 		vxLanOvrlyLogger.Infof("Configured VXLAN link %s@%s (UID %d, VNI %d, peer %s, vxh=%s, vx=%s, adopted=%t, vxCreated=%t)",
 			podName, spec.IntfName, spec.LinkUID, spec.VNI, spec.PeerNodeIP, hostVethName, hostVxName, adopted, vxCreated)
 
-		l := &Link{
+		toRegister = append(toRegister, &Link{
 			TopoNs:       topoNs,
 			PodName:      podName,
 			NetNS:        netNS,
@@ -311,27 +392,40 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 			VNI:          spec.VNI,
 			HostVethName: hostVethName,
 			HostVxName:   hostVxName,
-		}
-		toRegister = append(toRegister, readyEntry{link: l, requestSync: adopted})
+		})
 	}
 
-	// Bring up all newly created pod interfaces in a single netns switch.
-	if len(newlyCreated) > 0 {
+	// Rename, configure, and bring up all newly created pod interfaces in a single netns switch.
+	if len(toFinalize) > 0 {
 		if err := podNs.Do(func(_ ns.NetNS) error {
-			for _, nl := range newlyCreated {
-				podLink, err := netlink.LinkByName(nl.name)
+			etlHndl, etlErr := ethtool.NewEthtool()
+			if etlErr != nil {
+				vxLanOvrlyLogger.Warnf("failed to initialize ethtool in %s: %v", netNS, etlErr)
+			} else {
+				defer etlHndl.Close()
+			}
+			for _, pl := range toFinalize {
+				podLink, err := netlink.LinkByName(pl.tempName)
 				if err != nil {
-					return fmt.Errorf("failed to look up %q in %s: %w", nl.name, netNS, err)
+					return fmt.Errorf("failed to look up %q in %s: %w", pl.tempName, netNS, err)
+				}
+				if err := netlink.LinkSetName(podLink, pl.finalName); err != nil {
+					return fmt.Errorf("failed to rename %q -> %q in %s: %w", pl.tempName, pl.finalName, netNS, err)
 				}
 				if err := netlink.LinkSetTxQLen(podLink, txqLen); err != nil {
-					vxLanOvrlyLogger.Warnf("failed to set txqueuelen %d on %s in %s: %v", txqLen, nl.name, netNS, err)
+					vxLanOvrlyLogger.Warnf("failed to set txqueuelen %d on %s in %s: %v", txqLen, pl.finalName, netNS, err)
+				}
+				if etlHndl != nil {
+					if err := etlHndl.Change(pl.finalName, txOffloadDisabledMap); err != nil {
+						vxLanOvrlyLogger.Debugf("failed to disable tx offloads on %s in %s: %v", pl.finalName, netNS, err)
+					}
 				}
 				if err := netlink.LinkSetUp(podLink); err != nil {
-					return fmt.Errorf("failed to set %q up in %s: %w", nl.name, netNS, err)
+					return fmt.Errorf("failed to set %q up in %s: %w", pl.finalName, netNS, err)
 				}
-				if nl.ipNet != nil {
-					if err := netlink.AddrAdd(podLink, &netlink.Addr{IPNet: nl.ipNet}); err != nil {
-						return fmt.Errorf("failed to add IP %v to %q: %w", nl.ipNet, nl.name, err)
+				if pl.ipNet != nil {
+					if err := netlink.AddrAdd(podLink, &netlink.Addr{IPNet: pl.ipNet}); err != nil && !errors.Is(err, unix.EEXIST) {
+						return fmt.Errorf("failed to add IP %v to %q: %w", pl.ipNet, pl.finalName, err)
 					}
 				}
 			}
@@ -341,8 +435,11 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 		}
 	}
 
-	for _, entry := range toRegister {
-		registerLink(entry.link, entry.requestSync)
+	// Always requestSync so a recreated pod on the same node learns if its peer
+	// is already administratively down (cannot loop because SetWireCarrier
+	// replies with RequestSync=false).
+	for _, l := range toRegister {
+		registerLink(l, true)
 	}
 
 	return nil
@@ -362,12 +459,13 @@ func registerLink(l *Link, requestSync bool) {
 }
 
 // ensureHostVxlan ensures the host-side VXLAN device exists with the requested VNI
-// and remote peer IP, is UP, and has its MTU configured (best-effort if larger than
-// underlay MTU minus VXLAN overhead).
+// and remote peer IP, has IPv6 disabled, is UP, and has its MTU configured
+// (best-effort if larger than underlay MTU minus VXLAN overhead).
 func ensureHostVxlan(name string, parentIndex int, peerIP net.IP, vni, requestedMTU, txqLen int) (netlink.Link, bool, error) {
 	existing, err := netlink.LinkByName(name)
 	if err == nil {
 		if vx, ok := existing.(*netlink.Vxlan); ok && vx.VxlanId == vni && vx.Group.Equal(peerIP) && vx.VtepDevIndex == parentIndex {
+			disableIPv6(name)
 			if err := netlink.LinkSetUp(vx); err != nil {
 				return nil, false, fmt.Errorf("failed to set existing vxlan %s up: %w", name, err)
 			}
@@ -408,6 +506,7 @@ func ensureHostVxlan(name string, parentIndex int, peerIP net.IP, vni, requested
 			link = refreshed
 		}
 	}
+	disableIPv6(name)
 	if err := netlink.LinkSetUp(link); err != nil {
 		_ = netlink.LinkDel(link)
 		return nil, false, fmt.Errorf("failed to set vxlan %s up: %w", name, err)
@@ -424,6 +523,22 @@ func ensureTCBidirectionalRedirect(a, b netlink.Link) error {
 	return ensureTCRedirect(b, a)
 }
 
+func listIngressFilters(link netlink.Link) ([]netlink.Filter, error) {
+	const maxAttempts = 5
+	var lastErr error
+	for range maxAttempts {
+		filters, err := netlink.FilterList(link, netlink.HANDLE_MIN_INGRESS)
+		if err == nil {
+			return filters, nil
+		}
+		if !errors.Is(err, netlink.ErrDumpInterrupted) {
+			return nil, err
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
 func ensureTCRedirect(src, dst netlink.Link) error {
 	qdisc := &netlink.GenericQdisc{
 		QdiscAttrs: netlink.QdiscAttrs{
@@ -438,20 +553,30 @@ func ensureTCRedirect(src, dst netlink.Link) error {
 	}
 
 	// cls_matchall does not support in-place FilterReplace (returns EEXIST).
-	// Check existing ingress filters: keep if already redirecting to dst,
-	// otherwise delete stale filters and add the new one.
-	existing, err := netlink.FilterList(src, netlink.HANDLE_MIN_INGRESS)
-	if err == nil {
-		for _, f := range existing {
+	// Scan all existing ingress filters: keep a single matching redirect to dst
+	// and delete any stale or duplicate filters.
+	existing, err := listIngressFilters(src)
+	if err != nil {
+		return fmt.Errorf("listing ingress filters on %s: %w", src.Attrs().Name, err)
+	}
+	matched := false
+	for _, f := range existing {
+		if !matched {
 			if ma, ok := f.(*netlink.MatchAll); ok && len(ma.Actions) == 1 {
 				if mir, ok := ma.Actions[0].(*netlink.MirredAction); ok &&
 					mir.MirredAction == netlink.TCA_EGRESS_REDIR &&
 					mir.Ifindex == dst.Attrs().Index {
-					return nil
+					matched = true
+					continue
 				}
 			}
-			_ = netlink.FilterDel(f)
 		}
+		if err := netlink.FilterDel(f); err != nil && !errors.Is(err, unix.ENOENT) {
+			return fmt.Errorf("deleting stale ingress filter on %s: %w", src.Attrs().Name, err)
+		}
+	}
+	if matched {
+		return nil
 	}
 
 	filter := &netlink.MatchAll{
@@ -476,9 +601,10 @@ func ensureTCRedirect(src, dst netlink.Link) error {
 	return nil
 }
 
-// RemoveLink tears down a single registered VXLAN link (stops its carrier watcher
-// and deletes its host-side veth and vxlan interfaces).
-func RemoveLink(topoNs string, linkUID int64) {
+// RemoveLink tears down a single VXLAN link (stops its carrier watcher if
+// registered and deletes its deterministic host-side veth and vxlan interfaces
+// even on an activeLinks cache miss, e.g. after a daemon restart).
+func RemoveLink(topoNs, podName string, linkUID int64) {
 	key := linkKey{topoNs: topoNs, linkUID: linkUID}
 	activeLinks.mu.Lock()
 	l, ok := activeLinks.links[key]
@@ -486,12 +612,17 @@ func RemoveLink(topoNs string, linkUID int64) {
 		delete(activeLinks.links, key)
 	}
 	activeLinks.mu.Unlock()
-	if !ok {
+	if ok && l != nil {
+		stopCarrier(l)
+		deleteHostLink(l.HostVethName)
+		deleteHostLink(l.HostVxName)
 		return
 	}
-	stopCarrier(l)
-	deleteHostLink(l.HostVethName)
-	deleteHostLink(l.HostVxName)
+	if podName != "" {
+		vxhName, vxName := HostIntfNames(topoNs, podName, linkUID)
+		deleteHostLink(vxhName)
+		deleteHostLink(vxName)
+	}
 }
 
 // DeletePodLinks stops carrier watchers and deletes host-side interfaces for all

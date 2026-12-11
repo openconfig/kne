@@ -238,6 +238,12 @@ func TestSetWireCarrier(t *testing.T) {
 	watchCb("eth1", true)
 	_ = sender.next(t) // drain initial push
 
+	// Wrong TopoNs returns applied=false, err=nil.
+	applied, err = SetWireCarrier(&mpb.WireCarrier{WireIfId: 0, LinkUid: 7, TopoNs: "other-topo", PeerAdminUp: false})
+	if err != nil || applied {
+		t.Fatalf("wrong TopoNs: got applied=%t err=%v, want false, nil", applied, err)
+	}
+
 	// Apply peer admin-down.
 	applied, err = SetWireCarrier(&mpb.WireCarrier{WireIfId: 0, LinkUid: 7, TopoNs: "topo", PeerAdminUp: false})
 	if err != nil || !applied {
@@ -290,7 +296,7 @@ func TestSharedNSWatch(t *testing.T) {
 	}
 	mu.Unlock()
 
-	RemoveLink("topo", 1)
+	RemoveLink("topo", "r1", 1)
 	time.Sleep(20 * time.Millisecond)
 	mu.Lock()
 	if stops != 0 {
@@ -298,7 +304,7 @@ func TestSharedNSWatch(t *testing.T) {
 	}
 	mu.Unlock()
 
-	RemoveLink("topo", 2)
+	RemoveLink("topo", "r1", 2)
 	<-l1.carrierPusher().Done()
 	<-l2.carrierPusher().Done()
 	deadline := time.Now().Add(time.Second)

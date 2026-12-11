@@ -59,11 +59,11 @@ func startCarrier(wire *GRPCWire, requestSync bool) {
 		return
 	}
 	wire.mu.Lock()
-	if wire.carrier != nil {
+	if wire.carrier != nil || wire.carrierStopped {
 		wire.mu.Unlock()
 		return
 	}
-	ep := carrier.Endpoint{
+	p := carriers.NewPusher(carrier.Endpoint{
 		NetNS:    wire.LocalPodNetNS,
 		PodName:  wire.LocalPodName,
 		IntfName: wire.LocalPodIfaceName,
@@ -82,18 +82,11 @@ func startCarrier(wire *GRPCWire, requestSync bool) {
 				RequestSync: reqSync,
 			}, wire.PeerNodeIP, true
 		},
-	}
-	wire.mu.Unlock()
-
-	p := carriers.Start(ep, requestSync)
-	wire.mu.Lock()
-	if wire.carrier != nil {
-		wire.mu.Unlock()
-		carriers.Stop(p)
-		return
-	}
+	})
 	wire.carrier = p
 	wire.mu.Unlock()
+
+	carriers.Run(p, requestSync)
 }
 
 // stopCarrier stops lifting the admin state of the wire. It is idempotent and
@@ -102,7 +95,11 @@ func stopCarrier(wire *GRPCWire) {
 	if wire == nil {
 		return
 	}
-	carriers.Stop(wire.carrierPusher())
+	wire.mu.Lock()
+	wire.carrierStopped = true
+	p := wire.carrier
+	wire.mu.Unlock()
+	carriers.Stop(p)
 }
 
 // SetWireCarrier applies the admin state of the peer's end of a wire as the

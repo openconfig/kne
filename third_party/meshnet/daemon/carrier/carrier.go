@@ -130,27 +130,60 @@ type Pusher struct {
 	done     chan struct{}
 }
 
-// Start creates and starts a Pusher for ep, registering its netns watch.
-// If requestSync is true, the peer is asked to send its current admin state back.
-func (r *Registry) Start(ep Endpoint, requestSync bool) *Pusher {
-	p := &Pusher{
+// NewPusher allocates a Pusher for ep without starting its goroutine or netns
+// watch. Callers can store the returned Pusher under their own lock before
+// calling Registry.Run so a concurrent Stop cannot miss it.
+func (r *Registry) NewPusher(ep Endpoint) *Pusher {
+	return &Pusher{
 		reg:    r,
 		ep:     ep,
 		notify: make(chan struct{}, 1),
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
+}
+
+// Run launches p's goroutine, registers its netns watch, and schedules an
+// initial push. If Stop was already called on p, Run exits cleanly without
+// leaking a goroutine or watch.
+func (r *Registry) Run(p *Pusher, requestSync bool) {
+	if p == nil {
+		return
+	}
 	r.wg.Add(1)
 	go func() {
 		defer r.wg.Done()
 		p.run()
 	}()
+	if p.isStopped() {
+		return
+	}
 	if err := r.register(p); err != nil {
 		r.logger().Warnf("[CARRIER] cannot watch admin state of %s@%s in %s; peer carrier will not follow it: %v",
-			ep.PodName, ep.IntfName, ep.NetNS, err)
+			p.ep.PodName, p.ep.IntfName, p.ep.NetNS, err)
+	}
+	if p.isStopped() {
+		r.unregister(p)
+		return
 	}
 	p.Resend(requestSync)
+}
+
+// Start creates and starts a Pusher for ep, registering its netns watch.
+// If requestSync is true, the peer is asked to send its current admin state back.
+func (r *Registry) Start(ep Endpoint, requestSync bool) *Pusher {
+	p := r.NewPusher(ep)
+	r.Run(p, requestSync)
 	return p
+}
+
+func (p *Pusher) isStopped() bool {
+	select {
+	case <-p.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 // Stop unregisters p from its netns watch and stops its pusher goroutine.

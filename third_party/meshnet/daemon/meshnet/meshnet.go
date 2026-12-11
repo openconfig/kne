@@ -176,6 +176,11 @@ func interceptorLogger(l log.FieldLogger) logging.Logger {
 		}
 		entry := l.WithFields(f)
 
+		if f["grpc.method"] == "SetWireCarrier" && lvl == logging.LevelInfo {
+			entry.Debug(msg)
+			return
+		}
+
 		switch lvl {
 		case logging.LevelDebug:
 			entry.Debug(msg)

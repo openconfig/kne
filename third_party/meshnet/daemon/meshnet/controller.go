@@ -218,7 +218,6 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 			mnetdLogger.Warnf("ReconcilePodLinks: local pod %s has stale netns path %s; clearing active status", topo.GetName(), currentNetNS)
 			_ = m.CleanupPodLinks(ctx, topo)
 			_ = grpcwire.DeletePodWires(topo.GetNamespace(), topo.GetName())
-			vxlan.DeletePodLinks(topo.GetNamespace(), topo.GetName())
 			_ = m.clearPodAliveStatus(ctx, topo)
 			return nil
 		}
@@ -226,9 +225,11 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 
 	srcIP, netNS, active := isPodActive(topo)
 	if !active {
+		vxlan.DeletePodLinks(topo.GetNamespace(), topo.GetName())
 		return nil
 	}
 	if m.nodeIP != "" && srcIP != m.nodeIP {
+		vxlan.DeletePodLinks(topo.GetNamespace(), topo.GetName())
 		return nil
 	}
 
@@ -280,7 +281,7 @@ func (m *Meshnet) reconcilePodLinksInternal(ctx context.Context, topo *unstructu
 					mnetdLogger.Infof("ReconcilePodLinks: link UID %d for pod %s moved to same node; tearing down old gRPC wire", link.LinkUID, topo.GetName())
 					_ = grpcwire.RemoveWireAcrosAll(wire, true)
 				}
-				vxlan.RemoveLink(link.KubeNs, link.LinkUID)
+				vxlan.RemoveLink(link.KubeNs, topo.GetName(), link.LinkUID)
 
 				// If an interface with link.LocalIntf exists in netNS but is not a veth link (e.g. old TAP or VXLAN), remove it
 				if podNs, err := ns.GetNS(netNS); err == nil {
@@ -746,13 +747,17 @@ func (m *Meshnet) CleanupOrphanedHostVeths(ctx context.Context) error {
 	validHostNames := make(map[string]bool)
 	for _, u := range topos {
 		links, _ := parsePodLinks(u)
+		podSrcIP, _, podActive := isPodActive(u)
+		isLocal := podActive && (m.nodeIP == "" || podSrcIP == m.nodeIP)
 		for _, l := range links {
 			side0, side1 := wireutil.HostVethNames(l.KubeNs, l.PodName, l.PeerPodName, l.LinkUID)
 			validHostNames[side0] = true
 			validHostNames[side1] = true
-			vxhName, vxName := vxlan.HostIntfNames(l.KubeNs, l.PodName, l.LinkUID)
-			validHostNames[vxhName] = true
-			validHostNames[vxName] = true
+			if isLocal {
+				vxhName, vxName := vxlan.HostIntfNames(l.KubeNs, l.PodName, l.LinkUID)
+				validHostNames[vxhName] = true
+				validHostNames[vxName] = true
+			}
 		}
 	}
 
@@ -763,8 +768,9 @@ func (m *Meshnet) CleanupOrphanedHostVeths(ctx context.Context) error {
 
 	for _, l := range hostLinks {
 		name := l.Attrs().Name
-		isManaged := strings.HasPrefix(name, "vnm-") || strings.HasPrefix(name, "vxh-") || strings.HasPrefix(name, "vx-")
-		if isManaged && !validHostNames[name] {
+		isManagedVeth := (strings.HasPrefix(name, "vnm-") || strings.HasPrefix(name, vxlan.HostVethPrefix)) && l.Type() == "veth"
+		isManagedVxlan := strings.HasPrefix(name, vxlan.HostVxlanPrefix) && l.Type() == "vxlan"
+		if (isManagedVeth || isManagedVxlan) && !validHostNames[name] {
 			mnetdLogger.Infof("CleanupOrphanedHostVeths: removing orphaned host link %s (no matching Topology link)", name)
 			_ = netlink.LinkDel(l)
 		}

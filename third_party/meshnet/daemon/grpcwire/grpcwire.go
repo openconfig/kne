@@ -115,6 +115,7 @@ type GRPCWire struct {
 	PeerNodeIP            string          // Peer node IP
 	StopC                 chan struct{}   // the channel to send stop signal to the receive thread.
 	carrier               *carrier.Pusher // lifts the local end's admin state to the peer; see carrier.go.
+	carrierStopped        bool            // set by stopCarrier so a racing startCarrier does not leak.
 }
 
 // CloseStopC safely closes the wire's StopC channel at most once.
