@@ -14,6 +14,7 @@ import (
 	log "github.com/sirupsen/logrus"
 	"github.com/vishvananda/netlink"
 
+	"github.com/openconfig/kne/third_party/meshnet/daemon/carrier"
 	mpb "github.com/openconfig/kne/third_party/meshnet/daemon/proto/meshnet/v1beta1"
 )
 
@@ -109,11 +110,12 @@ type GRPCWire struct {
 	stopOnce sync.Once
 
 	mu                    sync.Mutex
-	IsReady               bool           // Is this wire ready.
-	WireIfaceIDOnPeerNode int64          // Peer end of the wire interface ID which is present in peer node
-	PeerNodeIP            string         // Peer node IP
-	StopC                 chan struct{}  // the channel to send stop signal to the receive thread.
-	carrier               *carrierPusher // lifts the local end's admin state to the peer; see carrier.go.
+	IsReady               bool            // Is this wire ready.
+	WireIfaceIDOnPeerNode int64           // Peer end of the wire interface ID which is present in peer node
+	PeerNodeIP            string          // Peer node IP
+	StopC                 chan struct{}   // the channel to send stop signal to the receive thread.
+	carrier               *carrier.Pusher // lifts the local end's admin state to the peer; see carrier.go.
+	carrierStopped        bool            // set by stopCarrier so a racing startCarrier does not leak.
 }
 
 // CloseStopC safely closes the wire's StopC channel at most once.
@@ -163,10 +165,10 @@ func (wire *GRPCWire) UpdateWire(peerIntfId int64, peerNodeIP string, stopC chan
 	// The peer may have re-created its end, so send it the local admin state
 	// again. This runs after wire.mu is released, since the pusher takes its
 	// own lock before wire.mu.
-	var p *carrierPusher
+	var p *carrier.Pusher
 	defer func() {
 		if p != nil {
-			p.resend(false)
+			p.Resend(false)
 		}
 	}()
 	wire.mu.Lock()

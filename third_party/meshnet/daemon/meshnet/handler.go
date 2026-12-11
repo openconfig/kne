@@ -103,6 +103,9 @@ func (m *Meshnet) Get(ctx context.Context, pod *mpb.PodQuery) (*mpb.Pod, error) 
 
 func (m *Meshnet) SetAlive(ctx context.Context, pod *mpb.Pod) (*mpb.BoolResponse, error) {
 	mnetdLogger.Infof("Setting %s's SrcIp=%s and NetNs=%s", pod.Name, pod.SrcIp, pod.NetNs)
+	if pod.SrcIp == "" || pod.NetNs == "" {
+		vxlan.DeletePodLinks(pod.KubeNs, pod.Name)
+	}
 
 	retryErr := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		result, err := m.getPod(ctx, pod.Name, pod.KubeNs)
@@ -380,6 +383,7 @@ func (m *Meshnet) Update(ctx context.Context, pod *mpb.RemotePod) (*mpb.BoolResp
 
 // ------------------------------------------------------------------------------------------------------
 func (m *Meshnet) RemGRPCWire(ctx context.Context, wireDef *mpb.WireDef) (*mpb.BoolResponse, error) {
+	vxlan.DeletePodLinks(wireDef.TopoNs, wireDef.LocalPodName)
 	if err := grpcwire.DeletePodWires(wireDef.TopoNs, wireDef.LocalPodName); err != nil {
 		return &mpb.BoolResponse{Response: false}, err
 	}
@@ -526,9 +530,24 @@ func (m *Meshnet) GRPCWireDownRemote(ctx context.Context, wireDef *mpb.WireDef) 
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// SetWireCarrier sets the carrier of the local end of a grpc-wire to the admin state of the peer's end.
+// Hooks replaced by tests.
+var (
+	setVXLANWireCarrier = vxlan.SetWireCarrier
+	setGRPCWireCarrier  = grpcwire.SetWireCarrier
+)
+
+// SetWireCarrier sets the carrier of the local end of a cross-node link (gRPC wire
+// when WireIfId > 0, VXLAN when WireIfId == 0) to the admin state of the peer's end.
 func (m *Meshnet) SetWireCarrier(ctx context.Context, req *mpb.WireCarrier) (*mpb.BoolResponse, error) {
-	applied, err := grpcwire.SetWireCarrier(req)
+	var (
+		applied bool
+		err     error
+	)
+	if req.GetWireIfId() == 0 {
+		applied, err = setVXLANWireCarrier(req)
+	} else {
+		applied, err = setGRPCWireCarrier(req)
+	}
 	if err != nil {
 		mnetdLogger.Errorf("SetWireCarrier for wire id %d (link %d) failed: %v", req.GetWireIfId(), req.GetLinkUid(), err)
 		return &mpb.BoolResponse{Response: false}, err
