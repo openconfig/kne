@@ -479,8 +479,14 @@ func TestConfigPush(t *testing.T) {
 			}
 
 			err = n.ConfigPush(ctx, r)
-			if err != nil && !tt.wantErr {
-				t.Fatalf("config push failed, error: %+v\n", err)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("config push succeeded, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("config push failed, error: %+v", err)
 			}
 		})
 	}
@@ -530,9 +536,19 @@ func TestEscapeConfig(t *testing.T) {
 			want:  "set / system location `value`",
 		},
 		{
-			desc:  "backslashes and dollar signs passthrough",
+			desc:  "backslashes escaped for sr_cli echo",
 			input: `set / system location \path\$ENV`,
-			want:  `set / system location \path\$ENV`,
+			want:  `set / system location \\path\\$ENV`,
+		},
+		{
+			desc:  "escaped quotes in config",
+			input: `set description "say \"hello\""`,
+			want:  `set description \"say \\\"hello\\\"\"`,
+		},
+		{
+			desc:  "trailing backslash",
+			input: `set / system location foo\`,
+			want:  `set / system location foo\\`,
 		},
 	}
 

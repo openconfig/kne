@@ -55,6 +55,12 @@ var (
 		CPU:    "2000m", // 2000 milliCPUs
 		Memory: "4Gi",   // 4 GB RAM
 	}
+
+	// echoArgEscaper prepares config for sr_cli's echo "..." redirection (not bash).
+	echoArgEscaper = strings.NewReplacer(
+		`\`, `\\`,
+		`"`, `\"`,
+	)
 )
 
 var (
@@ -191,9 +197,9 @@ func (n *Node) ConfigPush(ctx context.Context, r io.Reader) error {
 		return err
 	}
 
-	// Escape only double quotes so the config can be embedded in echo "..." without
-	// terminating the shell argument. Do not escape $, \, or backticks—the bytes must
-	// be written to kne-push-config unchanged (e.g. admin passwords and gNMI credentials).
+	// Escape for sr_cli's echo "..." redirection to pushCfgFile (not bash). Only \ and "
+	// are escaped so the echo argument is not terminated early. Do not escape $ or
+	// backticks—those bytes must land in kne-push-config unchanged (passwords, $aes$ keys).
 	cfg := escapeConfig(cfgBytes)
 
 	log.V(1).Infof("config to push:\n%s", cfg)
@@ -243,9 +249,9 @@ func (n *Node) ConfigPush(ctx context.Context, r io.Reader) error {
 	return nil
 }
 
-// escapeConfig escapes " for safe use inside echoCmd's double-quoted string only.
+// escapeConfig escapes \ and " for sr_cli's echo "..." argument in echoCmd.
 func escapeConfig(cfgBytes []byte) string {
-	return strings.ReplaceAll(string(cfgBytes), `"`, `\"`)
+	return echoArgEscaper.Replace(string(cfgBytes))
 }
 
 // Create creates a Nokia SR Linux node by interfacing with srl-labs/srl-controller

@@ -24,7 +24,7 @@ func testConfigPush(t *testing.T, dut *ondatra.DUTDevice) {
 		case ondatra.JUNIPER:
 			// TODO: Figure out Juniper config.
 		case ondatra.NOKIA:
-			tmpl = "host-name %s"
+			tmpl = "set / system name host-name %s"
 		}
 		cfg := fmt.Sprintf(tmpl, dut.Name())
 		dut.Config().New().WithText(cfg).Append(t)
