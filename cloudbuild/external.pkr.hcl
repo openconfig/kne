@@ -125,7 +125,7 @@ build {
       "sudo modprobe tcp_bbr",
       "echo \"1\" > sudo tee /proc/sys/net/bridge/bridge-nf-call-iptables",
       "echo \"1\" > sudo tee /proc/sys/net/ipv4/ip_forward",
-      "echo 'net.core.netdev_max_backlog = 10000\nnet.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216' | sudo tee /etc/sysctl.d/99-kne.conf",
+      "echo 'net.core.netdev_max_backlog = 10000\nnet.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\nnet.ipv4.neigh.default.gc_thresh1 = 8192\nnet.ipv4.neigh.default.gc_thresh2 = 32768\nnet.ipv4.neigh.default.gc_thresh3 = 65536\nnet.ipv6.neigh.default.gc_thresh1 = 8192\nnet.ipv6.neigh.default.gc_thresh2 = 32768\nnet.ipv6.neigh.default.gc_thresh3 = 65536' | sudo tee /etc/sysctl.d/99-kne.conf",
       "sudo sysctl --system",
       "sudo sysctl -p",
       "sudo mkdir -p /etc/containerd",
@@ -217,6 +217,7 @@ build {
       "/usr/local/bin/kind version && /usr/local/bin/kne --help > /dev/null",
       "git --version && tree --version && gnmic version && gribic version && gnoic version",
       "test \"$(stat -c '%u:%g:%a' /tmp/kne)\" = '0:0:1777'",
+      "test \"$(sysctl -n net.ipv4.neigh.default.gc_thresh3)\" = '65536' && test \"$(sysctl -n net.ipv6.neigh.default.gc_thresh3)\" = '65536'",
     ]
   }
 }
