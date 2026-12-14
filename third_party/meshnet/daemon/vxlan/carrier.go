@@ -5,10 +5,10 @@ package vxlan
 // interface is administratively up (IFF_UP).
 //
 // Each VXLAN link is plumbed as a veth pair between the pod netns and the host
-// netns (ethX <-> vxh-<hash>), wired via tc mirred to a host-side VXLAN device
-// (vx-<hash>). Local admin-state watching and coalesced SetWireCarrier pushes
+// netns (ethX <-> mnvh-<hash>), wired via tc mirred to a host-side VXLAN device
+// (mnvx-<hash>). Local admin-state watching and coalesced SetWireCarrier pushes
 // are handled by the shared daemon/carrier registry; on receipt, SetWireCarrier
-// toggles IFF_UP on vxh-<hash> in the host netns.
+// toggles IFF_UP on mnvh-<hash> in the host netns.
 
 import (
 	"context"

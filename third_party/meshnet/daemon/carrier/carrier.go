@@ -158,6 +158,7 @@ func (r *Registry) Run(p *Pusher, requestSync bool) {
 	if p.isStopped() {
 		return
 	}
+	p.Resend(requestSync)
 	if err := r.register(p); err != nil {
 		r.logger().Warnf("[CARRIER] cannot watch admin state of %s@%s in %s; peer carrier will not follow it: %v",
 			p.ep.PodName, p.ep.IntfName, p.ep.NetNS, err)
@@ -166,7 +167,6 @@ func (r *Registry) Run(p *Pusher, requestSync bool) {
 		r.unregister(p)
 		return
 	}
-	p.Resend(requestSync)
 }
 
 // Start creates and starts a Pusher for ep, registering its netns watch.
@@ -192,8 +192,8 @@ func (r *Registry) Stop(p *Pusher) {
 	if p == nil {
 		return
 	}
-	r.unregister(p)
 	p.close()
+	r.unregister(p)
 }
 
 // Wait blocks until all pushers started by r have exited.

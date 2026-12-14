@@ -863,9 +863,13 @@ func (m *Meshnet) RunControllerLoop(ctx context.Context) {
 				name := topo.GetName()
 				key := fmt.Sprintf("%s/%s", ns, name)
 
+				prevSrcIP, _, prevActive := isPodActive(m.topoCache.Get(ns, name))
+				wasLocal := prevActive && (m.nodeIP == "" || prevSrcIP == m.nodeIP)
+
 				m.topoCache.Put(topo)
 				srcIP, _, active := isPodActive(topo)
-				if active && (m.nodeIP == "" || srcIP == m.nodeIP) {
+				isLocal := active && (m.nodeIP == "" || srcIP == m.nodeIP)
+				if isLocal || wasLocal {
 					m.enqueueReconcile(key)
 				}
 				for _, depKey := range m.topoCache.GetDependents(ns, name) {
@@ -887,9 +891,13 @@ func (m *Meshnet) RunControllerLoop(ctx context.Context) {
 				name := topo.GetName()
 				key := fmt.Sprintf("%s/%s", ns, name)
 
+				prevSrcIP, _, prevActive := isPodActive(m.topoCache.Get(ns, name))
+				wasLocal := prevActive && (m.nodeIP == "" || prevSrcIP == m.nodeIP)
+
 				m.topoCache.Put(topo)
 				srcIP, _, active := isPodActive(topo)
-				if active && (m.nodeIP == "" || srcIP == m.nodeIP) {
+				isLocal := active && (m.nodeIP == "" || srcIP == m.nodeIP)
+				if isLocal || wasLocal {
 					m.enqueueReconcile(key)
 				}
 				for _, depKey := range m.topoCache.GetDependents(ns, name) {
@@ -998,10 +1006,13 @@ func (m *Meshnet) RunControllerLoop(ctx context.Context) {
 
 				switch event.Type {
 				case watch.Added, watch.Modified:
+					prevSrcIP, _, prevActive := isPodActive(m.topoCache.Get(ns, name))
+					wasLocal := prevActive && (m.nodeIP == "" || prevSrcIP == m.nodeIP)
+
 					m.topoCache.Put(topo)
 					srcIP, _, active := isPodActive(topo)
 					isLocal := active && (m.nodeIP == "" || srcIP == m.nodeIP)
-					if isLocal {
+					if isLocal || wasLocal {
 						m.enqueueReconcile(key)
 					}
 
