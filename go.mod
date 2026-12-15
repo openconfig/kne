@@ -1,6 +1,6 @@
 module github.com/openconfig/kne
 
-go 1.26.3
+go 1.26.8
 
 require (
 	cloud.google.com/go/cloudbuild v1.38.0
