@@ -134,3 +134,39 @@ func TestAddGRPCWiresRemoteBatch_InvalidNetNS(t *testing.T) {
 		t.Fatalf("expected response false for invalid netns")
 	}
 }
+
+func TestSetWireCarrierDispatch(t *testing.T) {
+	InitLogger()
+	origVXLAN, origGRPC := setVXLANWireCarrier, setGRPCWireCarrier
+	t.Cleanup(func() {
+		setVXLANWireCarrier = origVXLAN
+		setGRPCWireCarrier = origGRPC
+	})
+
+	var vxlanCalls, grpcCalls int
+	setVXLANWireCarrier = func(*mpb.WireCarrier) (bool, error) {
+		vxlanCalls++
+		return true, nil
+	}
+	setGRPCWireCarrier = func(*mpb.WireCarrier) (bool, error) {
+		grpcCalls++
+		return true, nil
+	}
+
+	m := &Meshnet{}
+	resp, err := m.SetWireCarrier(context.Background(), &mpb.WireCarrier{WireIfId: 0, LinkUid: 1, TopoNs: "t"})
+	if err != nil || !resp.GetResponse() {
+		t.Fatalf("SetWireCarrier(WireIfId=0) got resp=%v err=%v", resp, err)
+	}
+	if vxlanCalls != 1 || grpcCalls != 0 {
+		t.Fatalf("WireIfId=0 dispatch: vxlanCalls=%d grpcCalls=%d, want 1, 0", vxlanCalls, grpcCalls)
+	}
+
+	resp, err = m.SetWireCarrier(context.Background(), &mpb.WireCarrier{WireIfId: 5, LinkUid: 1, TopoNs: "t"})
+	if err != nil || !resp.GetResponse() {
+		t.Fatalf("SetWireCarrier(WireIfId=5) got resp=%v err=%v", resp, err)
+	}
+	if vxlanCalls != 1 || grpcCalls != 1 {
+		t.Fatalf("WireIfId=5 dispatch: vxlanCalls=%d grpcCalls=%d, want 1, 1", vxlanCalls, grpcCalls)
+	}
+}

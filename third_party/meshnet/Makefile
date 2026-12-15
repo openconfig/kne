@@ -80,6 +80,21 @@ e2e: wait-for-meshnet
 	kubectl exec r1 -- ping -c 1 12.12.12.2
 	kubectl exec r1 -- ping -c 1 13.13.13.3
 	kubectl exec r2 -- ping -c 1 23.23.23.3
+	@# Verify cross-node link-state propagation (r1:eth1 admin down -> r2:eth1 carrier down, then recover)
+	kubectl exec r1 -- ip link set eth1 down
+	@for i in $$(seq 1 20); do \
+		[ "$$(kubectl exec r2 -- cat /sys/class/net/eth1/carrier 2>/dev/null)" = "0" ] && break; \
+		sleep 0.5; \
+	done; \
+	test "$$(kubectl exec r2 -- cat /sys/class/net/eth1/carrier)" = "0"
+	@kubectl exec r2 -- sh -c 'test $$(( $$(cat /sys/class/net/eth1/flags) & 1 )) -eq 1'
+	kubectl exec r1 -- ip link set eth1 up
+	@for i in $$(seq 1 20); do \
+		[ "$$(kubectl exec r2 -- cat /sys/class/net/eth1/carrier 2>/dev/null)" = "1" ] && break; \
+		sleep 0.5; \
+	done; \
+	test "$$(kubectl exec r2 -- cat /sys/class/net/eth1/carrier)" = "1"
+	kubectl exec r1 -- ping -c 1 12.12.12.2
 
 .PHONY: e2e-mlink
 ## Run the end-to-end test with multi-links between a pair of nodes. 
