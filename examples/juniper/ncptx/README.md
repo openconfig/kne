@@ -3,7 +3,7 @@
 A newer Juniper native container, called ncPTX has been added to the cPTX product line.
 This native container is provided to Google and is not released publicly.
 
-# How to: verify and use the services on ncPTX
+## How to: verify and use the services on ncPTX
 
 This example shows how to verify and use the gRPC services on the ncPTX running in the KNE cluster.
 Prerequisite: follow the KNE docs [docs/README.md](https://github.com/openconfig/kne/tree/main/docs) to bring up a cluster using the KNE config `ncptx-ixia.pb.txt`.
@@ -102,6 +102,7 @@ $ gnmic -a 172.18.0.50:9339 -u root -p 'Google123' --encoding json   subscribe -
 ```
 
 ## Dial gNOI service using external service ip and outside port
+
 ```bash
 root@UB-BX:~# gnoic -a 172.18.0.50:9339 --skip-verify -u root -p Google123 file stat --path /etc/config/junos-factory.conf
 +------------------+--------------------------------+---------------------------+------------+------------+------+
@@ -187,7 +188,7 @@ entry: {
 ### ncPTX BX channelized
 
 | eth Linux Interface | Juniper CLI Interface |
-| ---                 | ---                   |
+| ------------------- | --------------------- |
 | `eth5`              | `et-0/0/0:0`          |
 | `eth6`              | `et-0/0/0:1`          |
 | `eth7`              | `et-0/0/0:2`          |
@@ -480,7 +481,7 @@ entry: {
 ### ncPTX BX unchannelized
 
 | eth Linux Interface | Juniper CLI Interface |
-| ---                 | ---                   |
+| ------------------- | --------------------- |
 | `eth5`              | `et-0/0/0`            |
 | `eth6`              | `et-0/0/1`            |
 | `eth7`              | `et-0/0/2`            |
@@ -521,7 +522,7 @@ entry: {
 ### ncPTX BT channelized
 
 | eth Linux Interface | Juniper CLI Interface |
-| ---                 | ---                   |
+| ------------------- | --------------------- |
 | `eth5`              | `et-0/0/0:0`          |
 | `eth6`              | `et-0/0/0:1`          |
 | `eth7`              | `et-0/0/0:2`          |
@@ -598,7 +599,7 @@ entry: {
 ### ncPTX BT unchannelized
 
 | eth Linux Interface | Juniper CLI Interface |
-| ---                 | ---                   |
+| ------------------- | --------------------- |
 | `eth5`              | `et-0/0/0`            |
 | `eth6`              | `et-0/0/1`            |
 | `eth7`              | `et-0/0/2`            |
