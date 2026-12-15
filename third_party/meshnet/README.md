@@ -104,8 +104,11 @@ administratively up. Running `ip link set eth1 down` in one pod therefore shows
   peer node's `meshnetd` (`Remote.SetWireCarrier`), which sets the carrier of
   its TAP with `TUNSETCARRIER` (Linux 5.0 or later). A TAP keeps carrier until
   the peer first reports its state.
-- **vxlan** (different nodes): not supported. The carrier of a vxlan link does
-  not follow its peer. Use the gRPC link type when link state matters.
+- **vxlan** (different nodes): each pod end is a veth pair whose host end is
+  wired to a host-side VXLAN device via `tc` `mirred` redirect. `meshnetd`
+  watches the pod-side admin state and sends it to the peer node's `meshnetd`
+  (`Remote.SetWireCarrier`), which toggles admin state on its host-side veth to
+  drive kernel carrier (`LOWER_UP`) on the peer pod's interface.
 
 ## Local Demo
 
