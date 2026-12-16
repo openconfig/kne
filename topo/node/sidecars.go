@@ -15,6 +15,7 @@ import (
 type PodSidecarPatch struct {
 	ShareProcessNamespace *bool              `json:"shareProcessNamespace,omitempty"`
 	Containers            []corev1.Container `json:"containers,omitempty"`
+	InitContainers        []corev1.Container `json:"initContainers,omitempty"`
 	Volumes               []corev1.Volume    `json:"volumes,omitempty"`
 }
 
@@ -24,7 +25,7 @@ func BuildSidecarPatch(cfg *tpb.Config) (*PodSidecarPatch, bool) {
 	if cfg == nil {
 		return nil, false
 	}
-	if len(cfg.GetSidecars()) == 0 && len(cfg.GetVolumes()) == 0 && !cfg.GetShareProcessNamespace() {
+	if len(cfg.GetSidecars()) == 0 && len(cfg.GetInitContainers()) == 0 && len(cfg.GetVolumes()) == 0 && !cfg.GetShareProcessNamespace() {
 		return nil, false
 	}
 	patch := &PodSidecarPatch{}
@@ -46,6 +47,9 @@ func BuildSidecarPatch(cfg *tpb.Config) (*PodSidecarPatch, bool) {
 	}
 	for _, sc := range cfg.GetSidecars() {
 		patch.Containers = append(patch.Containers, toK8sContainer(sc))
+	}
+	for _, ic := range cfg.GetInitContainers() {
+		patch.InitContainers = append(patch.InitContainers, toK8sContainer(ic))
 	}
 	return patch, true
 }
@@ -86,6 +90,7 @@ func ApplySidecarPatch(pod *corev1.Pod, cfg *tpb.Config) {
 		pod.Spec.ShareProcessNamespace = patch.ShareProcessNamespace
 	}
 	pod.Spec.Volumes = append(pod.Spec.Volumes, patch.Volumes...)
+	pod.Spec.InitContainers = append(pod.Spec.InitContainers, patch.InitContainers...)
 	pod.Spec.Containers = append(pod.Spec.Containers, patch.Containers...)
 }
 
@@ -108,6 +113,19 @@ func ApplySidecarPatchToUnstructured(obj map[string]any, cfg *tpb.Config) (bool,
 		}
 		if err := unstructured.SetNestedSlice(obj, items, "spec", "extraContainers"); err != nil {
 			return false, fmt.Errorf("setting spec.extraContainers: %w", err)
+		}
+	}
+	if len(patch.InitContainers) > 0 {
+		items := make([]any, 0, len(patch.InitContainers))
+		for i := range patch.InitContainers {
+			m, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&patch.InitContainers[i])
+			if err != nil {
+				return false, fmt.Errorf("converting init container %q: %w", patch.InitContainers[i].Name, err)
+			}
+			items = append(items, m)
+		}
+		if err := unstructured.SetNestedSlice(obj, items, "spec", "extraInitContainers"); err != nil {
+			return false, fmt.Errorf("setting spec.extraInitContainers: %w", err)
 		}
 	}
 	if len(patch.Volumes) > 0 {

@@ -201,6 +201,8 @@ message Config {
   repeated Volume volumes = 13;
   // Share the Linux PID namespace across containers in the Pod.
   bool share_process_namespace = 14;
+  // Generic init containers to run before the primary and sidecar containers.
+  repeated Container init_containers = 15;
 }
 
 // Container defines a generic sidecar container attached to a Node Pod.

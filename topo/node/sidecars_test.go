@@ -14,6 +14,9 @@ func TestApplySidecarsToPod(t *testing.T) {
 			{Name: "sidecar-certs", SecretName: "test-sidecar-certs"},
 			{Name: "sidecar-cfg", EmptyDir: true},
 		},
+		InitContainers: []*tpb.Container{
+			{Name: "copy-helper", Image: "example.com/helper:v1", Command: []string{"/helper", "--copy"}},
+		},
 		Sidecars: []*tpb.Container{
 			{
 				Name:       "agent",
@@ -49,6 +52,9 @@ func TestApplySidecarPatchToUnstructured(t *testing.T) {
 		Volumes: []*tpb.Volume{
 			{Name: "sidecar-certs", SecretName: "test-sidecar-certs"},
 		},
+		InitContainers: []*tpb.Container{
+			{Name: "copy-helper", Image: "example.com/helper:v1", Command: []string{"/helper", "--copy"}},
+		},
 		Sidecars: []*tpb.Container{
 			{Name: "agent", Image: "example.com/sidecar:v1", Command: []string{"/bin/agent"}},
 		},
@@ -61,6 +67,9 @@ func TestApplySidecarPatchToUnstructured(t *testing.T) {
 	spec := obj["spec"].(map[string]any)
 	if len(spec["extraContainers"].([]any)) != 1 {
 		t.Fatalf("expected 1 extraContainer, got %+v", spec["extraContainers"])
+	}
+	if len(spec["extraInitContainers"].([]any)) != 1 {
+		t.Fatalf("expected 1 extraInitContainer, got %+v", spec["extraInitContainers"])
 	}
 	if len(spec["extraVolumes"].([]any)) != 1 {
 		t.Fatalf("expected 1 extraVolume, got %+v", spec["extraVolumes"])
