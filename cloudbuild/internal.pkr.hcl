@@ -121,6 +121,9 @@ build {
       "echo 'net.core.netdev_max_backlog = 10000\nnet.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\nnet.ipv4.neigh.default.gc_thresh1 = 8192\nnet.ipv4.neigh.default.gc_thresh2 = 32768\nnet.ipv4.neigh.default.gc_thresh3 = 65536\nnet.ipv6.neigh.default.gc_thresh1 = 8192\nnet.ipv6.neigh.default.gc_thresh2 = 32768\nnet.ipv6.neigh.default.gc_thresh3 = 65536' | sudo tee /etc/sysctl.d/99-kne.conf",
       "sudo sysctl --system",
       "sudo sysctl -p",
+      "sudo mkdir -p /etc/systemd/network /etc/udev/rules.d",
+      "printf '[Match]\\nName=mnvh-* mnvx-* vnm-*\\n\\n[Link]\\nUnmanaged=yes\\n' | sudo tee /etc/systemd/network/10-kne-unmanaged.network",
+      "echo 'SUBSYSTEM==\"net\", KERNEL==\"mnvh-*|mnvx-*|vnm-*\", OPTIONS+=\"nowatch\", ENV{ID_NET_MANAGED_BY}=\"unmanaged\"' | sudo tee /etc/udev/rules.d/10-kne-meshnet.rules",
       "sudo mkdir -p /etc/containerd",
       "sudo containerd config default | sudo tee /etc/containerd/config.toml",
       // TODO: config.toml edits should be generated using a TOML parsing library.
@@ -283,6 +286,7 @@ build {
       "sudo iptables --version && sudo nft --version && sudo netstat --version",
       "test \"$(stat -c '%u:%g:%a' /tmp/kne)\" = '0:0:1777'",
       "test \"$(sysctl -n net.ipv4.neigh.default.gc_thresh3)\" = '65536' && test \"$(sysctl -n net.ipv6.neigh.default.gc_thresh3)\" = '65536'",
+      "test -s /etc/systemd/network/10-kne-unmanaged.network && test -s /etc/udev/rules.d/10-kne-meshnet.rules",
     ]
   }
 }
