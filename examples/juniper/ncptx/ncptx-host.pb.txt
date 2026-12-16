@@ -8,24 +8,16 @@ nodes: {
       config_path: "/home/evo/configdisk/"
       config_file: "juniper.conf"
       file: "juniper.config"
+      env: {
+        key: "CPTX_CHANNELIZED"
+        value: "0"
+      }
       cert: {
             self_signed: {
                 cert_name: "grpc-server-cert",
                 key_name: "N/A",
                 key_size: 4096,
             }
-        }
-    }
-    interfaces: {
-        key: "eth5"
-        value: {
-          name: "et-0/0/0"
-        }
-    }
-    interfaces: {
-        key: "eth6"
-        value: {
-          name: "et-0/0/1"
         }
     }
 }
