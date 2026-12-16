@@ -317,6 +317,10 @@ func (n *Node) Create(ctx context.Context) error {
 			return fmt.Errorf("node %s failed to set line cards: %w", n.Name(), err)
 		}
 	}
+	hasSidecars, err := node.ApplySidecarPatchToUnstructured(srlMap, n.GetProto().GetConfig())
+	if err != nil {
+		return fmt.Errorf("node %s failed to set sidecars: %w", n.Name(), err)
+	}
 	srlUnstructured := &unstructured.Unstructured{Object: srlMap}
 
 	c, err := dynamic.NewForConfig(n.RestConfig)
@@ -332,6 +336,11 @@ func (n *Node) Create(ctx context.Context) error {
 		// Srlinux CRDs without spec.components prune the field instead of rejecting it.
 		if _, found, _ := unstructured.NestedSlice(created.Object, "spec", "components"); !found {
 			log.Warningf("Node %s: the installed srl-controller does not support spec.components, line cards %v are ignored", n.Name(), components)
+		}
+	}
+	if hasSidecars && len(n.GetProto().GetConfig().GetSidecars()) > 0 {
+		if _, found, _ := unstructured.NestedSlice(created.Object, "spec", "extraContainers"); !found {
+			log.Warningf("Node %s: the installed srl-controller CRD does not support spec.extraContainers; sidecars were pruned", n.Name())
 		}
 	}
 

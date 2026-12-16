@@ -25,6 +25,13 @@ message Topology {
   string name = 1;  // Name of the topology - will be linked to the cluster name
   repeated Node nodes = 2;  // List of nodes in the topology
   repeated Link links = 3;  // connections between Nodes.
+  repeated Secret secrets = 4;  // Namespace-scoped Kubernetes Secrets created before nodes.
+}
+
+// Secret defines a generic namespace-scoped Kubernetes Secret created by KNE.
+message Secret {
+  string name = 1;
+  map<string, bytes> data = 2;
 }
 
 // Vendor of the node. Topology manager uses this enum to dispatch the node to
@@ -188,6 +195,40 @@ message Config {
   string init_image = 10;
   // Vendor-specific data
   google.protobuf.Any vendor_data = 11;
+  // Generic sidecar containers to run alongside the primary NOS container.
+  repeated Container sidecars = 12;
+  // Additional volumes mounted into sidecar containers.
+  repeated Volume volumes = 13;
+  // Share the Linux PID namespace across containers in the Pod.
+  bool share_process_namespace = 14;
+  // Generic init containers to run before the primary and sidecar containers.
+  repeated Container init_containers = 15;
+}
+
+// Container defines a generic sidecar container attached to a Node Pod.
+message Container {
+  string name = 1;
+  string image = 2;
+  repeated string command = 3;
+  repeated string args = 4;
+  map<string, string> env = 5;
+  repeated VolumeMount volume_mounts = 6;
+  bool privileged = 7;
+}
+
+// Volume defines a generic Kubernetes volume attached to a Node Pod.
+message Volume {
+  string name = 1;
+  string secret_name = 2;
+  bool empty_dir = 3;
+}
+
+// VolumeMount mounts a named Volume into a Container.
+message VolumeMount {
+  string name = 1;
+  string mount_path = 2;
+  string sub_path = 3;
+  bool read_only = 4;
 }
 
 message CertificateCfg {
