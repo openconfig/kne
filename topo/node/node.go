@@ -59,8 +59,10 @@ type Implementation interface {
 	// Pods provides a custom implementation for querying all pods created for
 	// for a node. Requires context, Kubernetes client interface and namespace.
 	Pods(context.Context) ([]*corev1.Pod, error)
-	// Services provides a custom implementation for querying all services created for
-	// for a node. Requires context, Kubernetes client interface and namespace.
+	// Services provides a custom implementation for querying all services created
+	// for a node. Implementations embedding *Impl that override Services must
+	// also override MatchServices (for example, returning nil, false) so batched
+	// service checks fall back to Services.
 	Services(context.Context) ([]*corev1.Service, error)
 	// BackToBackLoop returns a bool if the node supports links directly between
 	// two ports on the same node.
@@ -84,6 +86,48 @@ type ConfigPusher interface {
 // Resetter provides Reset interface to nodes.
 type Resetter interface {
 	ResetCfg(ctx context.Context) error
+}
+
+// ServiceIndex indexes Kubernetes Services in a namespace by pod label and
+// service name so callers can match many nodes from a single namespace-wide
+// List response. Callers must not mutate the maps or slices in ServiceIndex.
+type ServiceIndex struct {
+	ByPod  map[string][]*corev1.Service
+	ByName map[string]*corev1.Service
+}
+
+// NewServiceIndex builds a ServiceIndex from a namespace-wide ServiceList.
+// Services grouped under each pod label are sorted by Name to match
+// (*Impl).Services.
+func NewServiceIndex(list *corev1.ServiceList) *ServiceIndex {
+	idx := &ServiceIndex{
+		ByPod:  map[string][]*corev1.Service{},
+		ByName: map[string]*corev1.Service{},
+	}
+	if list == nil {
+		return idx
+	}
+	for i := range list.Items {
+		s := &list.Items[i]
+		idx.ByName[s.Name] = s
+		if pod := s.Labels["pod"]; pod != "" {
+			idx.ByPod[pod] = append(idx.ByPod[pod], s)
+		}
+	}
+	for _, svcs := range idx.ByPod {
+		sort.Slice(svcs, func(i, j int) bool {
+			return svcs[i].Name < svcs[j].Name
+		})
+	}
+	return idx
+}
+
+// ServiceMatcher is an optional interface implemented by nodes that can match
+// their Kubernetes Services from a pre-fetched namespace-wide ServiceIndex.
+// Implementations that require custom lookup logic (for example, via a vendor
+// CRD) return (nil, false) so callers fall back to Services.
+type ServiceMatcher interface {
+	MatchServices(idx *ServiceIndex) (svcs []*corev1.Service, ok bool)
 }
 
 // Node is the base interface for all node implementations in KNE.
@@ -946,7 +990,9 @@ func (n *Impl) Pods(ctx context.Context) ([]*corev1.Pod, error) {
 	return []*corev1.Pod{p}, nil
 }
 
-// Services returns the service definitions for the node.
+// Services returns the service definitions for the node. Types embedding *Impl
+// that override Services must also override MatchServices so batched lookups do
+// not bypass the custom Services implementation.
 func (n *Impl) Services(ctx context.Context) ([]*corev1.Service, error) {
 	if len(n.Proto.Services) == 0 {
 		return nil, nil
@@ -972,6 +1018,31 @@ func (n *Impl) Services(ctx context.Context) ([]*corev1.Service, error) {
 		return svcs[i].Name < svcs[j].Name
 	})
 	return svcs, nil
+}
+
+// MatchServices resolves the node's Services from a pre-fetched ServiceIndex,
+// preserving (*Impl).Services semantics:
+//
+//   - Returns (nil, true) when the node declares no services.
+//   - Returns (nil, false) when idx is nil so callers fall back to Services.
+//   - Returns services labeled pod=<name> sorted by Name when present.
+//   - Falls back to service-<name> when the pod label is absent (for example,
+//     operator-created services).
+//   - Returns (nil, true) when neither exists yet.
+func (n *Impl) MatchServices(idx *ServiceIndex) ([]*corev1.Service, bool) {
+	if len(n.Proto.GetServices()) == 0 {
+		return nil, true
+	}
+	if idx == nil {
+		return nil, false
+	}
+	if svcs := idx.ByPod[n.Name()]; len(svcs) > 0 {
+		return svcs, true
+	}
+	if svc, ok := idx.ByName[fmt.Sprintf("service-%s", n.Name())]; ok {
+		return []*corev1.Service{svc}, true
+	}
+	return nil, true
 }
 
 func getImpl(impl *Impl) (Node, error) {

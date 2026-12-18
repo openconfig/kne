@@ -88,9 +88,12 @@ var (
 		Version:  topologyv1.GroupVersion,
 		Resource: "topologies",
 	}
+)
 
-	defaultServiceTimeout = 2 * time.Minute
-	minServiceTimeout     = 30 * time.Second
+const (
+	defaultServiceStallTimeout = 2 * time.Minute
+	minServiceTimeout          = 30 * time.Second
+	defaultServicePollInterval = 500 * time.Millisecond
 )
 
 // Manager is a topology manager for a cluster instance.
@@ -117,6 +120,11 @@ type Manager struct {
 	// ReportUsage is unset. An empty string will result in the
 	// default topic being used.
 	reportUsageTopicID string
+
+	// Optional test overrides; zero values use package defaults.
+	serviceStallTimeout time.Duration
+	servicePollInterval time.Duration
+	now                 func() time.Time
 }
 
 type Option func(m *Manager)
@@ -904,7 +912,7 @@ func (m *Manager) checkNodeStatus(ctx context.Context, timeout time.Duration) er
 
 func calculateServiceTimeout(timeout, elapsed time.Duration) time.Duration {
 	if timeout == 0 {
-		return defaultServiceTimeout
+		return 0
 	}
 	floor := minServiceTimeout
 	if timeout < floor {
@@ -917,11 +925,47 @@ func calculateServiceTimeout(timeout, elapsed time.Duration) time.Duration {
 	return rem
 }
 
-// checkServiceStatus reports service status, waiting until services configured on nodes are ready
-// (e.g. LoadBalancer services have an ingress IP/hostname assigned).
+// checkServiceStatus waits until services configured on all topology nodes are
+// ready (for example, LoadBalancer services have an ingress IP or hostname
+// assigned). When timeout > 0, polling stops after timeout elapses. When
+// timeout == 0, polling continues while pending node count decreases and stops
+// with a warning if no progress occurs for the stall timeout. Context
+// cancellation returns ctx.Err() immediately.
 func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration) error {
-	foundAll := false
-	processed := make(map[string]bool)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	matchers := make(map[string]node.Node, len(m.nodes))
+	fallbacks := make(map[string]node.Node)
+	for name, n := range m.nodes {
+		if len(n.GetProto().GetServices()) == 0 {
+			continue
+		}
+		if m.kClient != nil {
+			if _, ok := n.(node.ServiceMatcher); ok {
+				matchers[name] = n
+				continue
+			}
+		}
+		fallbacks[name] = n
+	}
+	lastPending := len(matchers) + len(fallbacks)
+	if lastPending == 0 {
+		return nil
+	}
+
+	stallTimeout := m.serviceStallTimeout
+	if stallTimeout <= 0 {
+		stallTimeout = defaultServiceStallTimeout
+	}
+	pollInterval := m.servicePollInterval
+	if pollInterval <= 0 {
+		pollInterval = defaultServicePollInterval
+	}
+	nowFn := m.now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
 
 	type statusResult struct {
 		name  string
@@ -930,62 +974,103 @@ func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration)
 		err   error
 	}
 
-	// Check until end state or timeout sec expired
-	start := time.Now()
-	for (timeout == 0 || time.Since(start) < timeout) && !foundAll {
+	ns := m.topo.GetName()
+	start := nowFn()
+	lastProgress := start
+
+	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		foundAll = true
-		var wg sync.WaitGroup
-		resCh := make(chan statusResult, len(m.nodes))
-		for name, n := range m.nodes {
-			if processed[name] {
-				continue
-			}
-			if len(n.GetProto().GetServices()) == 0 {
-				processed[name] = true
-				continue
-			}
 
-			wg.Add(1)
-			go func(name string, nod node.Node) {
-				defer wg.Done()
-				ready, err := nodeServicesReady(ctx, nod)
-				resCh <- statusResult{name: name, nod: nod, ready: ready, err: err}
-			}(name, n)
-		}
-		wg.Wait()
-		close(resCh)
-
-		for res := range resCh {
-			if res.err != nil {
-				return fmt.Errorf("node %s: service check failed: %w", res.nod, res.err)
+		if len(matchers) > 0 {
+			svcList, err := m.kClient.CoreV1().Services(ns).List(ctx, metav1.ListOptions{})
+			if err != nil {
+				return fmt.Errorf("listing services in namespace %q: %w", ns, err)
 			}
-			if res.ready {
-				log.Infof("Node %s: Services ready", res.nod)
-				processed[res.name] = true
-			} else {
-				foundAll = false
+			idx := node.NewServiceIndex(svcList)
+			for name, n := range matchers {
+				svcs, matched := n.(node.ServiceMatcher).MatchServices(idx)
+				if !matched {
+					delete(matchers, name)
+					fallbacks[name] = n
+					continue
+				}
+				if servicesReady(svcs) {
+					log.Infof("Node %s: Services ready", n)
+					delete(matchers, name)
+				}
 			}
 		}
-		if !foundAll {
-			select {
-			case <-ctx.Done():
-				return fmt.Errorf("context canceled waiting for services: %w", ctx.Err())
-			case <-time.After(500 * time.Millisecond):
+
+		if len(fallbacks) > 0 {
+			var wg sync.WaitGroup
+			resCh := make(chan statusResult, len(fallbacks))
+			for name, nod := range fallbacks {
+				wg.Go(func() {
+					ready, err := nodeServicesReady(ctx, nod)
+					resCh <- statusResult{name: name, nod: nod, ready: ready, err: err}
+				})
 			}
+			wg.Wait()
+			close(resCh)
+
+			for res := range resCh {
+				if res.err != nil {
+					return fmt.Errorf("node %s: service check failed: %w", res.nod, res.err)
+				}
+				if res.ready {
+					log.Infof("Node %s: Services ready", res.nod)
+					delete(fallbacks, res.name)
+				}
+			}
+		}
+
+		pendingCount := len(matchers) + len(fallbacks)
+		if pendingCount == 0 {
+			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		now := nowFn()
+		if pendingCount < lastPending {
+			lastPending = pendingCount
+			lastProgress = now
+		}
+
+		var remaining time.Duration
+		if timeout > 0 {
+			remaining = timeout - now.Sub(start)
+		} else {
+			remaining = stallTimeout - now.Sub(lastProgress)
+		}
+		if remaining <= 0 {
+			break
+		}
+
+		timer := time.NewTimer(min(pollInterval, remaining))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
 		}
 	}
-	if !foundAll {
-		var pending []string
-		for name := range m.nodes {
-			if !processed[name] {
-				pending = append(pending, name)
-			}
-		}
-		sort.Strings(pending)
-		log.Warningf("Failed to determine status of service resources in %v for nodes: %v", timeout, pending)
+
+	names := make([]string, 0, len(matchers)+len(fallbacks))
+	for name := range matchers {
+		names = append(names, name)
+	}
+	for name := range fallbacks {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if timeout > 0 {
+		log.Warningf("Failed to determine status of service resources in %v for nodes: %v", timeout, names)
+	} else {
+		log.Warningf("No service readiness progress for %v (%d nodes still pending): %v", stallTimeout, len(names), names)
 	}
 	return nil
 }
@@ -1008,6 +1093,18 @@ func isServiceReady(s *corev1.Service) bool {
 	return true
 }
 
+func servicesReady(svcs []*corev1.Service) bool {
+	if len(svcs) == 0 {
+		return false
+	}
+	for _, s := range svcs {
+		if !isServiceReady(s) {
+			return false
+		}
+	}
+	return true
+}
+
 func nodeServicesReady(ctx context.Context, nod node.Node) (bool, error) {
 	svcs, err := nod.Services(ctx)
 	if err != nil {
@@ -1016,15 +1113,7 @@ func nodeServicesReady(ctx context.Context, nod node.Node) (bool, error) {
 		}
 		return false, err
 	}
-	if len(svcs) == 0 {
-		return false, nil
-	}
-	for _, s := range svcs {
-		if !isServiceReady(s) {
-			return false, nil
-		}
-	}
-	return true, nil
+	return servicesReady(svcs), nil
 }
 
 type Resources struct {
