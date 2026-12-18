@@ -100,7 +100,8 @@ const (
 	StatusFailed  Status = "FAILED"
 	StatusUnknown Status = "UNKNOWN"
 
-	ConfigVolumeName = "startup-config-volume"
+	ConfigVolumeName    = "startup-config-volume"
+	ConfigSrcVolumeName = "startup-config-src-volume"
 
 	OndatraRoleLabel = "ondatra-role"
 	OndatraRoleDUT   = "DUT"
@@ -112,7 +113,7 @@ type NewNodeFn func(n *Impl) (Node, error)
 var (
 	mu          sync.Mutex
 	vendorTypes = map[tpb.Vendor]NewNodeFn{}
-	tempCfgDir  = "/tmp/kne"
+	tempCfgDir  = DefaultConfigDir
 )
 
 // Constraints struct holds the values for node constraints like CPU, Memory.
@@ -422,25 +423,9 @@ func (n *Impl) CreateConfig(ctx context.Context) (*corev1.Volume, error) {
 			},
 		}
 	default: // size greater than 1MB, use hostPath
-		if err := os.MkdirAll(tempCfgDir, 0666); err != nil {
-			return nil, err
-		}
-		f, err := os.CreateTemp(tempCfgDir, fmt.Sprintf("kne-%s-config-*.cfg", n.Proto.Name))
+		path, err := writeConfigFile(tempCfgDir, n.Proto.Name, data)
 		if err != nil {
-			return nil, err
-		}
-		path := f.Name()
-		if _, err := f.Write(data); err != nil {
-			os.Remove(path)
-			return nil, err
-		}
-		if err := f.Chmod(0444); err != nil {
-			os.Remove(path)
-			return nil, err
-		}
-		if err := f.Close(); err != nil {
-			os.Remove(path)
-			return nil, err
+			return nil, fmt.Errorf("failed to write startup config file: %w", err)
 		}
 		log.V(1).Infof("Created config file %s", path)
 		vs = corev1.VolumeSource{
@@ -590,6 +575,18 @@ const (
 	v6ProxyRunAsUser = 65532
 )
 
+// v6ProxyShellCommand returns the /bin/sh -c command that runs socat to forward
+// external IPv6 traffic on nodePort to 127.0.0.1:nodePort. When BBR is allowed
+// by the host kernel, it requests TCP_CONGESTION=bbr (level 6 = IPPROTO_TCP,
+// optname 13 = TCP_CONGESTION) on the WAN-facing listening socket so streams
+// leaving the cluster ramp up reliably without setting BBR host-wide.
+func v6ProxyShellCommand(nodePort int32) string {
+	return fmt.Sprintf(
+		`opts="fork,reuseaddr,max-children=%d"; grep -qw bbr /proc/sys/net/ipv4/tcp_allowed_congestion_control 2>/dev/null && opts="$opts,setsockopt-string=6:13:bbr"; exec socat "TCP6-LISTEN:%d,$opts" "TCP4:127.0.0.1:%d"`,
+		defaultSocatMaxChildren, nodePort, nodePort,
+	)
+}
+
 // CreateService creates services for the node based on the underlying proto.
 func (n *Impl) CreateService(ctx context.Context) (rErr error) {
 	if len(n.Proto.Services) == 0 {
@@ -689,12 +686,10 @@ func (n *Impl) CreateService(ctx context.Context) (rErr error) {
 			if svc, ok := n.Proto.Services[uint32(sp.Port)]; ok && svc.GetExternalIpv6() {
 				if sp.NodePort > 0 {
 					proxyContainers = append(proxyContainers, corev1.Container{
-						Name:  fmt.Sprintf("socat-%d", sp.NodePort),
-						Image: DefaultV6ProxyImage,
-						Args: []string{
-							fmt.Sprintf("TCP6-LISTEN:%d,fork,reuseaddr,max-children=%d", sp.NodePort, defaultSocatMaxChildren),
-							fmt.Sprintf("TCP4:127.0.0.1:%d", sp.NodePort),
-						},
+						Name:            fmt.Sprintf("socat-%d", sp.NodePort),
+						Image:           DefaultV6ProxyImage,
+						Command:         []string{"/bin/sh", "-c"},
+						Args:            []string{v6ProxyShellCommand(sp.NodePort)},
 						ImagePullPolicy: corev1.PullIfNotPresent,
 						SecurityContext: &corev1.SecurityContext{
 							AllowPrivilegeEscalation: pointer.Bool(false),
@@ -810,13 +805,13 @@ func (n *Impl) DeleteConfig(ctx context.Context) error {
 		return err
 	}
 	for _, vol := range pod.Spec.Volumes {
-		if vol.Name != ConfigVolumeName {
+		if vol.Name != ConfigVolumeName && vol.Name != ConfigSrcVolumeName {
 			continue
 		}
 		switch vs := vol.VolumeSource; {
 		case vs.HostPath != nil:
 			path := vs.HostPath.Path
-			if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			if err := removeConfigFile(tempCfgDir, path); err != nil {
 				return err
 			}
 			log.V(1).Infof("Deleted config file %s", path)

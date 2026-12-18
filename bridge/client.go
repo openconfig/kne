@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -98,14 +99,16 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 func (c *Client) Run(ctx context.Context) error {
 	dialOpts := c.cfg.DialOpts
 	if len(dialOpts) == 0 {
+		d := Dialer()
+		dialOpts = []grpc.DialOption{
+			grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+				return d.DialContext(ctx, "tcp", addr)
+			}),
+		}
 		if c.cfg.UseALTS {
-			dialOpts = []grpc.DialOption{
-				grpc.WithTransportCredentials(alts.NewClientCreds(alts.DefaultClientOptions())),
-			}
+			dialOpts = append(dialOpts, grpc.WithTransportCredentials(alts.NewClientCreds(alts.DefaultClientOptions())))
 		} else {
-			dialOpts = []grpc.DialOption{
-				grpc.WithTransportCredentials(insecure.NewCredentials()),
-			}
+			dialOpts = append(dialOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		}
 	}
 

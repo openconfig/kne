@@ -28,14 +28,17 @@ import (
 	"github.com/openconfig/kne/metrics"
 	"github.com/openconfig/kne/pods"
 	epb "github.com/openconfig/kne/proto/event"
+	"github.com/openconfig/kne/topo/node"
 	"github.com/pborman/uuid"
 	metallbv1 "go.universe.tf/metallb/api/v1beta1"
 	"golang.org/x/sync/errgroup"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	kversion "k8s.io/apimachinery/pkg/version"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/clientcmd"
@@ -76,6 +79,7 @@ var (
 	kindSetupGARAccess     = kind.SetupGARAccess
 	homeDir                = homedir.HomeDir
 	kindLoadContainerImage = loadContainerImageWithFallback
+	kindConfigDir          = node.DefaultConfigDir
 )
 
 type Cluster interface {
@@ -825,7 +829,7 @@ func (k *KindSpec) checkDependencies() error {
 
 func (k *KindSpec) create() error {
 	// Create a KNE dir under /tmp intended to hold files to be mounted into the kind cluster.
-	if err := os.MkdirAll("/tmp/kne", os.ModePerm); err != nil {
+	if err := node.EnsureConfigDir(kindConfigDir); err != nil {
 		return err
 	}
 	if k.Recycle {
@@ -1376,8 +1380,9 @@ func (m *MeshnetSpec) Healthy(ctx context.Context) error {
 		FieldSelector: fields.SelectorFromSet(fields.Set{metav1.ObjectNameField: "meshnet"}).String(),
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("failed to create watcher for meshnet daemonset: %w", err)
 	}
+	defer w.Stop()
 	for {
 		if ctx.Err() != nil {
 			return fmt.Errorf("context canceled before meshnet healthy: %w", ctx.Err())
@@ -1389,9 +1394,12 @@ func (m *MeshnetSpec) Healthy(ctx context.Context) error {
 			if !ok {
 				return fmt.Errorf("watch channel closed before meshnet healthy")
 			}
+			if e.Type == watch.Error {
+				return fmt.Errorf("watch failed before meshnet healthy: %w", apierrors.FromObject(e.Object))
+			}
 			d, ok := e.Object.(*appsv1.DaemonSet)
 			if !ok {
-				return fmt.Errorf("invalid object type: %T", d)
+				return fmt.Errorf("invalid object type: %T", e.Object)
 			}
 			if d.Status.NumberReady == d.Status.DesiredNumberScheduled &&
 				d.Status.NumberUnavailable == 0 {
@@ -1682,8 +1690,9 @@ func deploymentHealthy(ctx context.Context, c kubernetes.Interface, name string)
 	log.Infof("Waiting on deployment %q to be healthy", name)
 	w, err := c.AppsV1().Deployments(name).Watch(ctx, metav1.ListOptions{})
 	if err != nil {
-		return fmt.Errorf("failed to create watcher for deployment %q", name)
+		return fmt.Errorf("failed to create watcher for deployment %q: %w", name, err)
 	}
+	defer w.Stop()
 	ch := w.ResultChan()
 	for {
 		if ctx.Err() != nil {
@@ -1696,9 +1705,12 @@ func deploymentHealthy(ctx context.Context, c kubernetes.Interface, name string)
 			if !ok {
 				return fmt.Errorf("watch channel closed before %q healthy", name)
 			}
+			if e.Type == watch.Error {
+				return fmt.Errorf("watch failed before %q healthy: %w", name, apierrors.FromObject(e.Object))
+			}
 			d, ok := e.Object.(*appsv1.Deployment)
 			if !ok {
-				return fmt.Errorf("invalid object type: %T", d)
+				return fmt.Errorf("invalid object type: %T", e.Object)
 			}
 			var r int32 = 1
 			if d.Spec.Replicas != nil {

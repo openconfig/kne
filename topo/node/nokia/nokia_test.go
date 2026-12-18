@@ -326,21 +326,26 @@ func TestResetCfg(t *testing.T) {
 
 	tests := []struct {
 		desc     string
-		wantErr  bool
+		wantErrs []string
 		ni       *node.Impl
 		testFile string
 	}{
 		{
-			// successfully configure certificate
+			// modern revert-checkpoint syntax succeeds on first try
 			desc:     "success",
-			wantErr:  false,
 			ni:       ni,
 			testFile: "testdata/reset_config_success",
 		},
 		{
-			// device returns "Error: %s" -- we expect to fail
+			// modern syntax rejected on older SR Linux, falls back to legacy syntax
+			desc:     "legacy fallback success",
+			ni:       ni,
+			testFile: "testdata/reset_config_legacy_success",
+		},
+		{
+			// both modern and legacy commands fail -- preserves both errors
 			desc:     "failure",
-			wantErr:  true,
+			wantErrs: []string{"something bad happened", "Unknown token 'checkpoint'"},
 			ni:       ni,
 			testFile: "testdata/reset_config_failure",
 		},
@@ -379,8 +384,16 @@ func TestResetCfg(t *testing.T) {
 			ctx := context.Background()
 
 			err = n.ResetCfg(ctx)
-			if err != nil && !tt.wantErr {
-				t.Fatalf("resetting config failed, error: %+v\n", err)
+			if len(tt.wantErrs) == 0 {
+				if err != nil {
+					t.Fatalf("ResetCfg() unexpected error: %v", err)
+				}
+				return
+			}
+			for _, want := range tt.wantErrs {
+				if s := errdiff.Substring(err, want); s != "" {
+					t.Fatalf("ResetCfg() unexpected error: %s", s)
+				}
 			}
 		})
 	}
@@ -466,8 +479,14 @@ func TestConfigPush(t *testing.T) {
 			}
 
 			err = n.ConfigPush(ctx, r)
-			if err != nil && !tt.wantErr {
-				t.Fatalf("config push failed, error: %+v\n", err)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("config push succeeded, want error")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("config push failed, error: %+v", err)
 			}
 		})
 	}
@@ -502,19 +521,34 @@ func TestEscapeConfig(t *testing.T) {
 			want:  `set / system location \"set with config push\"`,
 		},
 		{
-			desc:  "dollar signs",
+			desc:  "password with dollar unchanged",
+			input: `set / system aaa authentication admin-user admin password example$password`,
+			want:  `set / system aaa authentication admin-user admin password example$password`,
+		},
+		{
+			desc:  "dollar signs passthrough",
 			input: "set / system location $(value)",
-			want:  `set / system location \$(value)`,
+			want:  "set / system location $(value)",
 		},
 		{
-			desc:  "backticks",
+			desc:  "backticks passthrough",
 			input: "set / system location `value`",
-			want:  "set / system location \\`value\\`",
+			want:  "set / system location `value`",
 		},
 		{
-			desc:  "backslashes and dollar signs",
+			desc:  "backslashes escaped for sr_cli echo",
 			input: `set / system location \path\$ENV`,
-			want:  `set / system location \\path\\\$ENV`,
+			want:  `set / system location \\path\\$ENV`,
+		},
+		{
+			desc:  "escaped quotes in config",
+			input: `set description "say \"hello\""`,
+			want:  `set description \"say \\\"hello\\\"\"`,
+		},
+		{
+			desc:  "trailing backslash",
+			input: `set / system location foo\`,
+			want:  `set / system location foo\\`,
 		},
 	}
 

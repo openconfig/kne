@@ -18,7 +18,6 @@ package bridge
 import (
 	"context"
 	"fmt"
-	"net"
 	"os/signal"
 	"syscall"
 	"time"
@@ -121,7 +120,7 @@ func New() *cobra.Command {
 
 func runServer(ctx context.Context, listenPort int, useALTS bool) error {
 	addr := fmt.Sprintf(":%d", listenPort)
-	lis, err := net.Listen("tcp", addr)
+	lis, err := bridge.ListenConfig().Listen(ctx, "tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}

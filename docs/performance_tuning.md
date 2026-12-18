@@ -24,11 +24,24 @@ net.core.netdev_max_backlog = 10000
 # Increase maximum OS socket receive and send buffer sizes to 16 MB
 net.core.rmem_max = 16777216
 net.core.wmem_max = 16777216
+
+# Raise IPv4/IPv6 neighbor (ARP/NDP) table GC thresholds (64x kernel defaults)
+# for high-density multi-pod topologies sharing a single host kernel
+net.ipv4.neigh.default.gc_thresh1 = 8192
+net.ipv4.neigh.default.gc_thresh2 = 32768
+net.ipv4.neigh.default.gc_thresh3 = 65536
+net.ipv6.neigh.default.gc_thresh1 = 8192
+net.ipv6.neigh.default.gc_thresh2 = 32768
+net.ipv6.neigh.default.gc_thresh3 = 65536
 ```
 
-Apply the configuration immediately:
+Load the `tcp_bbr` kernel module at boot (so the packet bridge and IPv6
+NodePort proxy can opt into BBR per-socket without changing the host-wide
+default), and apply the sysctl configuration immediately:
 
 ```bash
+echo tcp_bbr | sudo tee /etc/modules-load.d/tcp_bbr.conf
+sudo modprobe tcp_bbr
 sudo sysctl --system
 ```
 
@@ -48,6 +61,34 @@ sudo sysctl --system
   consumption for every socket. Default buffer sizes (`rmem_default` and `wmem_default`)
   remain at standard Linux defaults (~212 KB) to prevent microservices containers
   from exhausting memory when opening numerous internal IPC sockets.
+- **`net.ipv{4,6}.neigh.default.gc_thresh{1,2,3} = 8192 / 32768 / 65536`**:
+  Linux maintains a single kernel-global IPv4 ARP table (`arp_tbl`) and a single
+  IPv6 Neighbor Discovery table (`nd_tbl`) shared across all network namespaces
+  on a host, with stock defaults of `128 / 512 / 1024`. In large-scale topologies
+  packing many high-port-count router pods onto each node (such as dozens of pods
+  with hundreds of active point-to-point interfaces running BGP unnumbered or
+  numbered L3 peering), the total number of directly connected neighbors per node
+  can easily exceed `1024`, causing `neighbor table overflow!` errors and stalled
+  or flapping routing sessions. Scaling the defaults uniformly by 64x preserves
+  the kernel's `1:4:8` ratio, keeps forced garbage collection (`gc_thresh2`) and
+  the hard ceiling (`gc_thresh3`) well above dense per-node link counts, and
+  still allows periodic cleanup (`gc_thresh1`) of stale or failed entries at
+  scale. Neighbor entries are allocated on demand, so small topologies incur no
+  extra memory overhead (and a full 65,536-entry table consumes only a few tens
+  of MB).
+- **`tcp_bbr` kernel module (per-socket BBR)**:
+  gRPC Wire streams to peers outside the cluster (e.g. to a FORWARD node's
+  packet bridge, including through the `external_ipv6` `socat` proxy) can cross
+  a WAN path with tens of milliseconds of RTT, with the node as the TCP sender
+  for frames leaving the emulation. With the default CUBIC, slow start
+  occasionally ends early and the stream takes well over a second to reach the
+  offered rate, which can overflow the packet bridge's queue. Rather than
+  setting `net.ipv4.tcp_congestion_control = bbr` globally—which is inherited
+  by every emulated router pod's network namespace and can break vendor NOS
+  control planes—the host only loads `tcp_bbr`, and the packet bridge and
+  `external_ipv6` proxy opt into `TCP_CONGESTION = bbr` on their own sockets
+  (on modern Linux kernels, BBR paces itself internally without needing a
+  global `fq` qdisc).
 
 > **Note**: These sysctl settings are pre-baked into KNE GCE VM images built via
 > CloudBuild/Packer (`cloudbuild/internal.pkr.hcl` and

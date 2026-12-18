@@ -34,10 +34,11 @@ import (
 
 const (
 	scrapliPlatformName = "nokia_srl"
-	// srl-controller v0.6.0+ creates a named checkpoint "initial" on node startup
-	// configuration reset is therefore done by reverting to this checkpoint
-	configResetCmd = "/tools system configuration checkpoint initial revert"
-	pushCfgFile    = "/home/admin/kne-push-config"
+	// srl-controller v0.6.0+ creates a named checkpoint "initial" on node startup;
+	// configuration reset is therefore done by reverting to this checkpoint.
+	configResetCmd       = "/tools system configuration revert-checkpoint name initial"
+	configResetCmdLegacy = "/tools system configuration checkpoint initial revert"
+	pushCfgFile          = "/home/admin/kne-push-config"
 )
 
 var (
@@ -55,11 +56,10 @@ var (
 		Memory: "4Gi",   // 4 GB RAM
 	}
 
-	configEscaper = strings.NewReplacer(
+	// echoArgEscaper prepares config for sr_cli's echo "..." redirection (not bash).
+	echoArgEscaper = strings.NewReplacer(
 		`\`, `\\`,
 		`"`, `\"`,
-		"`", "\\`",
-		"$", `\$`,
 	)
 )
 
@@ -197,8 +197,9 @@ func (n *Node) ConfigPush(ctx context.Context, r io.Reader) error {
 		return err
 	}
 
-	// replace quotes and special characters in the config with escaped characters, so that we can echo this config
-	// via `echo` CLI commands.
+	// Escape for sr_cli's echo "..." redirection to pushCfgFile (not bash). Only \ and "
+	// are escaped so the echo argument is not terminated early. Do not escape $ or
+	// backticks—those bytes must land in kne-push-config unchanged (passwords, $aes$ keys).
 	cfg := escapeConfig(cfgBytes)
 
 	log.V(1).Infof("config to push:\n%s", cfg)
@@ -240,7 +241,7 @@ func (n *Node) ConfigPush(ctx context.Context, r io.Reader) error {
 	if mresp.Failed != nil {
 		log.Infof("%s - failed config push", n.Impl.Proto.Name)
 
-		return resp.Failed
+		return mresp.Failed
 	}
 
 	log.Infof("%s - finished pushing config", n.Name())
@@ -248,9 +249,9 @@ func (n *Node) ConfigPush(ctx context.Context, r io.Reader) error {
 	return nil
 }
 
-// escapeConfig escapes special characters in cfgBytes.
+// escapeConfig escapes \ and " for sr_cli's echo "..." argument in echoCmd.
 func escapeConfig(cfgBytes []byte) string {
-	return configEscaper.Replace(string(cfgBytes))
+	return echoArgEscaper.Replace(string(cfgBytes))
 }
 
 // Create creates a Nokia SR Linux node by interfacing with srl-labs/srl-controller
@@ -471,28 +472,43 @@ func defaults(pb *tpb.Node) *tpb.Node {
 }
 
 // ResetCfg resets the config of the node by reverting to a named checkpoint "initial"
-// that is created by srl-controller for each node.
-func (n *Node) ResetCfg(ctx context.Context) error {
+// that is created by srl-controller for each node. It tries the newer SR Linux
+// revert-checkpoint syntax first and falls back to the legacy checkpoint revert
+// syntax for older SR Linux releases.
+func (n *Node) ResetCfg(ctx context.Context) (retErr error) {
 	log.Infof("%s resetting config", n.Name())
 
-	err := n.SpawnCLIConn()
+	if err := n.SpawnCLIConn(); err != nil {
+		return err
+	}
+	defer func() {
+		if closeErr := n.cliConn.Close(); closeErr != nil && retErr == nil {
+			retErr = closeErr
+		}
+	}()
+
+	resp, err := n.cliConn.SendConfig(configResetCmd)
 	if err != nil {
 		return err
 	}
-
-	resp, err := n.cliConn.SendConfig(
-		configResetCmd,
-	)
-	if err != nil {
-		return err
+	if resp.Failed == nil {
+		log.Infof("%s - finished resetting config", n.Name())
+		return nil
 	}
 
+	firstErr := resp.Failed
+	log.Infof("%s - modern checkpoint revert failed (%v), trying legacy syntax", n.Name(), firstErr)
+
+	resp, err = n.cliConn.SendConfig(configResetCmdLegacy)
+	if err != nil {
+		return fmt.Errorf("failed to reset config: %w (legacy fallback failed: %w)", firstErr, err)
+	}
 	if resp.Failed != nil {
-		return resp.Failed
+		return fmt.Errorf("failed to reset config: %w (legacy fallback failed: %w)", firstErr, resp.Failed)
 	}
-	log.Infof("%s - finished resetting config", n.Name())
 
-	return n.cliConn.Close()
+	log.Infof("%s - finished resetting config", n.Name())
+	return nil
 }
 
 // SpawnCLIConn spawns a CLI connection towards a Network OS using `kubectl exec` terminal and ensures CLI is ready
