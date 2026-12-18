@@ -90,10 +90,10 @@ type Resetter interface {
 
 // ServiceIndex indexes Kubernetes Services in a namespace by pod label and
 // service name so callers can match many nodes from a single namespace-wide
-// List response. Callers must not mutate the maps or slices in ServiceIndex.
+// List response.
 type ServiceIndex struct {
-	ByPod  map[string][]*corev1.Service
-	ByName map[string]*corev1.Service
+	byPod  map[string][]*corev1.Service
+	byName map[string]*corev1.Service
 }
 
 // NewServiceIndex builds a ServiceIndex from a namespace-wide ServiceList.
@@ -101,20 +101,20 @@ type ServiceIndex struct {
 // (*Impl).Services.
 func NewServiceIndex(list *corev1.ServiceList) *ServiceIndex {
 	idx := &ServiceIndex{
-		ByPod:  map[string][]*corev1.Service{},
-		ByName: map[string]*corev1.Service{},
+		byPod:  map[string][]*corev1.Service{},
+		byName: map[string]*corev1.Service{},
 	}
 	if list == nil {
 		return idx
 	}
 	for i := range list.Items {
 		s := &list.Items[i]
-		idx.ByName[s.Name] = s
+		idx.byName[s.Name] = s
 		if pod := s.Labels["pod"]; pod != "" {
-			idx.ByPod[pod] = append(idx.ByPod[pod], s)
+			idx.byPod[pod] = append(idx.byPod[pod], s)
 		}
 	}
-	for _, svcs := range idx.ByPod {
+	for _, svcs := range idx.byPod {
 		sort.Slice(svcs, func(i, j int) bool {
 			return svcs[i].Name < svcs[j].Name
 		})
@@ -1036,10 +1036,10 @@ func (n *Impl) MatchServices(idx *ServiceIndex) ([]*corev1.Service, bool) {
 	if idx == nil {
 		return nil, false
 	}
-	if svcs := idx.ByPod[n.Name()]; len(svcs) > 0 {
+	if svcs := idx.byPod[n.Name()]; len(svcs) > 0 {
 		return svcs, true
 	}
-	if svc, ok := idx.ByName[fmt.Sprintf("service-%s", n.Name())]; ok {
+	if svc, ok := idx.byName[fmt.Sprintf("service-%s", n.Name())]; ok {
 		return []*corev1.Service{svc}, true
 	}
 	return nil, true

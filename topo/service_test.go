@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -859,5 +860,135 @@ func TestCheckServiceStatusFallbackError(t *testing.T) {
 	err := m.checkServiceStatus(t.Context(), 0)
 	if !errors.Is(err, wantErr) {
 		t.Errorf("checkServiceStatus(ctx, 0) fallback error = %v, want %v", err, wantErr)
+	}
+}
+
+func TestFormatPendingNodes(t *testing.T) {
+	t.Parallel()
+
+	many := make([]string, maxLoggedPendingNodes+5)
+	for i := range many {
+		many[i] = fmt.Sprintf("n%02d", i)
+	}
+
+	tests := []struct {
+		name  string
+		names []string
+		want  string
+	}{
+		{
+			name:  "single_node",
+			names: []string{"r1"},
+			want:  "r1",
+		},
+		{
+			name:  "at_cap_not_truncated",
+			names: many[:maxLoggedPendingNodes],
+			want:  strings.Join(many[:maxLoggedPendingNodes], ", "),
+		},
+		{
+			name:  "over_cap_truncated",
+			names: many,
+			want:  strings.Join(many[:maxLoggedPendingNodes], ", ") + " ... (+5 more)",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := formatPendingNodes(tc.names); got != tc.want {
+				t.Errorf("formatPendingNodes(%d names) = %q, want %q", len(tc.names), got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCheckServiceStatusCanceledReportsPendingNodes(t *testing.T) {
+	t.Parallel()
+
+	const ns = "cancel-pending-names-ns"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	kf := kfake.NewSimpleClientset()
+	kf.PrependReactor("list", "services", func(action ktest.Action) (bool, runtime.Object, error) {
+		return true, &corev1.ServiceList{
+			Items: []corev1.Service{
+				*newTestLBService(ns, "service-ready-std", "ready-std", "10.0.5.1"),
+				*newTestLBService(ns, "service-pending-std", "pending-std", ""),
+			},
+		}, nil
+	})
+
+	pendingFallback := &nonMatcherNode{
+		Node: newTestStandardNode(ns, "pending-custom", kf),
+		spy: serviceSpy{
+			fn: func(_ context.Context, _ int) ([]*corev1.Service, error) {
+				cancel()
+				return []*corev1.Service{newTestLBService(ns, "custom-svc", "", "")}, nil
+			},
+		},
+	}
+
+	m := &Manager{
+		topo: &tpb.Topology{Name: ns},
+		nodes: map[string]node.Node{
+			"ready-std":      newTestStandardNode(ns, "ready-std", kf),
+			"pending-std":    newTestStandardNode(ns, "pending-std", kf),
+			"pending-custom": pendingFallback,
+		},
+		kClient:             kf,
+		serviceStallTimeout: time.Hour,
+		servicePollInterval: time.Hour,
+	}
+
+	err := m.checkServiceStatus(ctx, 0)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("checkServiceStatus(canceledCtx, 0) error = %v, want %v", err, context.Canceled)
+	}
+	msg := err.Error()
+	for _, wantName := range []string{"pending-custom", "pending-std"} {
+		if !strings.Contains(msg, wantName) {
+			t.Errorf("checkServiceStatus(canceledCtx, 0) error = %q, want pending node %q included", msg, wantName)
+		}
+	}
+	if strings.Contains(msg, "ready-std") {
+		t.Errorf("checkServiceStatus(canceledCtx, 0) error = %q, must not include ready node %q", msg, "ready-std")
+	}
+}
+
+func TestCheckServiceStatusTimerClampsToRemaining(t *testing.T) {
+	t.Parallel()
+
+	const ns = "clamp-timer-ns"
+	// Safety deadline ensures the test fails promptly instead of hanging for an
+	// hour if the sleep timer is not clamped to remaining.
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	kf := kfake.NewSimpleClientset(
+		newTestLBService(ns, "service-n0", "n0", ""),
+	)
+
+	m := &Manager{
+		topo:                &tpb.Topology{Name: ns},
+		nodes:               map[string]node.Node{"n0": newTestStandardNode(ns, "n0", kf)},
+		kClient:             kf,
+		serviceStallTimeout: time.Hour,
+		servicePollInterval: time.Hour,
+	}
+
+	if err := m.checkServiceStatus(ctx, 20*time.Millisecond); err != nil {
+		t.Fatalf("checkServiceStatus(ctx, 20ms) with 1h pollInterval returned error %v, want nil", err)
+	}
+
+	var listActions int
+	for _, act := range kf.Actions() {
+		if act.GetResource().Resource == "services" && act.GetVerb() == "list" {
+			listActions++
+		}
+	}
+	if listActions < 2 {
+		t.Errorf("checkServiceStatus(ctx, 20ms) list actions = %d, want >= 2", listActions)
 	}
 }

@@ -1212,8 +1212,8 @@ func TestNewServiceIndex(t *testing.T) {
 			name: "nil_list",
 			list: nil,
 			want: &ServiceIndex{
-				ByPod:  map[string][]*corev1.Service{},
-				ByName: map[string]*corev1.Service{},
+				byPod:  map[string][]*corev1.Service{},
+				byName: map[string]*corev1.Service{},
 			},
 		},
 		{
@@ -1228,10 +1228,10 @@ func TestNewServiceIndex(t *testing.T) {
 				},
 			},
 			want: &ServiceIndex{
-				ByPod: map[string][]*corev1.Service{
+				byPod: map[string][]*corev1.Service{
 					"r1": {&svcLB, &svcClusterIP, &svcNodePort},
 				},
-				ByName: map[string]*corev1.Service{
+				byName: map[string]*corev1.Service{
 					"service-r1":           &svcLB,
 					"service-r1-clusterip": &svcClusterIP,
 					"service-r1-nodeport":  &svcNodePort,
@@ -1246,7 +1246,7 @@ func TestNewServiceIndex(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			got := NewServiceIndex(tc.list)
-			if diff := cmp.Diff(tc.want, got); diff != "" {
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(ServiceIndex{})); diff != "" {
 				t.Errorf("%s: NewServiceIndex() diff (-want +got):\n%s", tc.name, diff)
 			}
 		})

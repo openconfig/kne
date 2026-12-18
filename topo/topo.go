@@ -94,6 +94,7 @@ const (
 	defaultServiceStallTimeout = 2 * time.Minute
 	minServiceTimeout          = 30 * time.Second
 	defaultServicePollInterval = 500 * time.Millisecond
+	maxLoggedPendingNodes      = 20
 )
 
 // Manager is a topology manager for a cluster instance.
@@ -930,11 +931,9 @@ func calculateServiceTimeout(timeout, elapsed time.Duration) time.Duration {
 // assigned). When timeout > 0, polling stops after timeout elapses. When
 // timeout == 0, polling continues while pending node count decreases and stops
 // with a warning if no progress occurs for the stall timeout. Context
-// cancellation returns ctx.Err() immediately.
+// cancellation returns an error wrapping ctx.Err() with the still-pending node
+// names.
 func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
 	matchers := make(map[string]node.Node, len(m.nodes))
 	fallbacks := make(map[string]node.Node)
 	for name, n := range m.nodes {
@@ -980,7 +979,7 @@ func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration)
 
 	for {
 		if err := ctx.Err(); err != nil {
-			return err
+			return pendingServicesErr(matchers, fallbacks, err)
 		}
 
 		if len(matchers) > 0 {
@@ -1031,7 +1030,7 @@ func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration)
 			return nil
 		}
 		if err := ctx.Err(); err != nil {
-			return err
+			return pendingServicesErr(matchers, fallbacks, err)
 		}
 
 		now := nowFn()
@@ -1054,11 +1053,21 @@ func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return ctx.Err()
+			return pendingServicesErr(matchers, fallbacks, ctx.Err())
 		case <-timer.C:
 		}
 	}
 
+	names := pendingServiceNames(matchers, fallbacks)
+	if timeout > 0 {
+		log.Warningf("Failed to determine status of service resources in %v (%d nodes still pending): %s", timeout, len(names), formatPendingNodes(names))
+	} else {
+		log.Warningf("No service readiness progress for %v (%d nodes still pending): %s", stallTimeout, len(names), formatPendingNodes(names))
+	}
+	return nil
+}
+
+func pendingServiceNames(matchers, fallbacks map[string]node.Node) []string {
 	names := make([]string, 0, len(matchers)+len(fallbacks))
 	for name := range matchers {
 		names = append(names, name)
@@ -1067,12 +1076,19 @@ func (m *Manager) checkServiceStatus(ctx context.Context, timeout time.Duration)
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	if timeout > 0 {
-		log.Warningf("Failed to determine status of service resources in %v for nodes: %v", timeout, names)
-	} else {
-		log.Warningf("No service readiness progress for %v (%d nodes still pending): %v", stallTimeout, len(names), names)
+	return names
+}
+
+func formatPendingNodes(names []string) string {
+	if len(names) <= maxLoggedPendingNodes {
+		return strings.Join(names, ", ")
 	}
-	return nil
+	return fmt.Sprintf("%s ... (+%d more)", strings.Join(names[:maxLoggedPendingNodes], ", "), len(names)-maxLoggedPendingNodes)
+}
+
+func pendingServicesErr(matchers, fallbacks map[string]node.Node, err error) error {
+	names := pendingServiceNames(matchers, fallbacks)
+	return fmt.Errorf("waiting for %d pending service nodes (%s): %w", len(names), formatPendingNodes(names), err)
 }
 
 func isServiceReady(s *corev1.Service) bool {
