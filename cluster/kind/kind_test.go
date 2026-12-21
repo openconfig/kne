@@ -6,7 +6,6 @@ import (
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/go-cmp/cmp/cmpopts"
 	"github.com/openconfig/gnmi/errdiff"
 	kexec "github.com/openconfig/kne/exec"
 	fexec "github.com/openconfig/kne/exec/fake"
@@ -120,14 +119,38 @@ func TestClusterKindNodes(t *testing.T) {
 		desc: "is kind multinode",
 		resp: []fexec.Response{
 			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
-			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane kne-worker"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane\nkne-worker\n"},
 		},
 		want: []string{"kne-control-plane", "kne-worker"},
+	}, {
+		desc: "is kind with provider notice",
+		resp: []fexec.Response{
+			// kind prints this notice to stderr before the node names. The
+			// fake writes Stdout before Stderr, so keep it in Stdout to
+			// preserve that order.
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "using docker due to KIND_EXPERIMENTAL_PROVIDER\nkne-control-plane\nkne-worker\n"},
+		},
+		want: []string{"kne-control-plane", "kne-worker"},
+	}, {
+		desc: "is kind with notice on stderr",
+		resp: []fexec.Response{
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane\nkne-worker\n", Stderr: "using docker due to KIND_EXPERIMENTAL_PROVIDER\n"},
+		},
+		want: []string{"kne-control-plane", "kne-worker"},
+	}, {
+		desc: "is kind ha",
+		resp: []fexec.Response{
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-external-load-balancer\nkne-control-plane\nkne-control-plane2\nkne-worker\n"},
+		},
+		want: []string{"kne-control-plane", "kne-control-plane2", "kne-worker"},
 	}, {
 		desc: "no nodes",
 		resp: []fexec.Response{
 			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
-			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stderr: "No kind nodes found for cluster \"kne\".\n"},
 		},
 		want: []string{},
 	}, {
@@ -145,9 +168,10 @@ func TestClusterKindNodes(t *testing.T) {
 	}, {
 		desc: "failed to get nodes",
 		resp: []fexec.Response{
-			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Err: "failed to get name"},
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stderr: "ERROR: failed to list nodes\n", Err: "exit status 1"},
 		},
-		wantErr: "unable to determine cluster name",
+		wantErr: "failed to list kind nodes: exit status 1: ERROR: failed to list nodes",
 	}}
 	for _, tt := range tests {
 		t.Run(tt.desc, func(t *testing.T) {
@@ -158,11 +182,11 @@ func TestClusterKindNodes(t *testing.T) {
 			kexec.Command = cmds.Command
 			defer checkCmds(t, cmds)
 
-			got, err := clusterKindNodes()
+			_, got, err := clusterKindNodes()
 			if s := errdiff.Substring(err, tt.wantErr); s != "" {
 				t.Errorf("unexpected error: %s", s)
 			}
-			if s := cmp.Diff(tt.want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); s != "" {
+			if s := cmp.Diff(tt.want, got); s != "" {
 				t.Errorf("clusterKindNodes() unexpected diff (-want +got):\n%s", s)
 			}
 		})
@@ -195,11 +219,23 @@ func TestSetupGARAccess(t *testing.T) {
 		resp: []fexec.Response{
 			{Cmd: "docker", Args: []string{"login", "-u", "oauth2accesstoken", "--password-stdin", "https://us-west1-docker.pkg.dev"}},
 			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
-			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane kne-worker"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane\nkne-worker\n"},
 			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-control-plane:/var/lib/kubelet/config.json"}},
 			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "systemctl", "restart", "kubelet.service"}},
 			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-worker:/var/lib/kubelet/config.json"}},
 			{Cmd: "docker", Args: []string{"exec", "kne-worker", "systemctl", "restart", "kubelet.service"}},
+		},
+	}, {
+		desc: "1 reg, ha",
+		regs: []string{"us-west1-docker.pkg.dev"},
+		resp: []fexec.Response{
+			{Cmd: "docker", Args: []string{"login", "-u", "oauth2accesstoken", "--password-stdin", "https://us-west1-docker.pkg.dev"}},
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-external-load-balancer\nkne-control-plane\nkne-control-plane2\n"},
+			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-control-plane:/var/lib/kubelet/config.json"}},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "systemctl", "restart", "kubelet.service"}},
+			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-control-plane2:/var/lib/kubelet/config.json"}},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane2", "systemctl", "restart", "kubelet.service"}},
 		},
 	}, {
 		desc: "0 nodes",
@@ -207,8 +243,9 @@ func TestSetupGARAccess(t *testing.T) {
 		resp: []fexec.Response{
 			{Cmd: "docker", Args: []string{"login", "-u", "oauth2accesstoken", "--password-stdin", "https://us-west1-docker.pkg.dev"}},
 			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
-			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stderr: "No kind nodes found for cluster \"kne\".\n"},
 		},
+		wantErr: `no nodes found in kind cluster "kne"`,
 	}, {
 		desc: "2 regs",
 		regs: []string{"us-west1-docker.pkg.dev", "us-central1-docker.pkg.dev"},
@@ -331,6 +368,34 @@ func TestRefreshGARAccess(t *testing.T) {
 			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "systemctl", "restart", "kubelet.service"}},
 		},
 	}, {
+		desc: "1 reg, 2 nodes",
+		resp: []fexec.Response{
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane\nkne-worker\n"},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "cat", "/var/lib/kubelet/config.json"}, Stdout: `{"auths": {"us-west1-docker.pkg.dev": {}}}`},
+			{Cmd: "docker", Args: []string{"login", "-u", "oauth2accesstoken", "--password-stdin", "https://us-west1-docker.pkg.dev"}},
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-control-plane\nkne-worker\n"},
+			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-control-plane:/var/lib/kubelet/config.json"}},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "systemctl", "restart", "kubelet.service"}},
+			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-worker:/var/lib/kubelet/config.json"}},
+			{Cmd: "docker", Args: []string{"exec", "kne-worker", "systemctl", "restart", "kubelet.service"}},
+		},
+	}, {
+		desc: "1 reg, ha",
+		resp: []fexec.Response{
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-external-load-balancer\nkne-control-plane\nkne-control-plane2\n"},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "cat", "/var/lib/kubelet/config.json"}, Stdout: `{"auths": {"us-west1-docker.pkg.dev": {}}}`},
+			{Cmd: "docker", Args: []string{"login", "-u", "oauth2accesstoken", "--password-stdin", "https://us-west1-docker.pkg.dev"}},
+			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stdout: "kne-external-load-balancer\nkne-control-plane\nkne-control-plane2\n"},
+			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-control-plane:/var/lib/kubelet/config.json"}},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane", "systemctl", "restart", "kubelet.service"}},
+			{Cmd: "docker", Args: []string{"cp", ".*/config.json", "kne-control-plane2:/var/lib/kubelet/config.json"}},
+			{Cmd: "docker", Args: []string{"exec", "kne-control-plane2", "systemctl", "restart", "kubelet.service"}},
+		},
+	}, {
 		desc: "2 regs",
 		resp: []fexec.Response{
 			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
@@ -354,7 +419,7 @@ func TestRefreshGARAccess(t *testing.T) {
 		desc: "0 nodes",
 		resp: []fexec.Response{
 			{Cmd: "kubectl", Args: []string{"config", "current-context"}, Stdout: "kind-kne"},
-			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}},
+			{Cmd: "kind", Args: []string{"get", "nodes", "--name", "kne"}, Stderr: "No kind nodes found for cluster \"kne\".\n"},
 		},
 	}, {
 		desc: "invalid docker cfg",
