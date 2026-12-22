@@ -39,7 +39,19 @@ const (
 	configResetCmd       = "/tools system configuration revert-checkpoint name initial"
 	configResetCmdLegacy = "/tools system configuration checkpoint initial revert"
 	pushCfgFile          = "/home/admin/kne-push-config"
+
+	nokiaMgmtPIDName      = "sshd_config_mgmt"
+	kneBinVolumeName      = "kne-bin"
+	kneBinMountPath       = "/kne-bin"
+	kneNetnsExecPath      = "/kne-bin/netns_exec"
+	copyNetnsExecInitName = "copy-netns-exec"
+	netnsExecImageEnv     = "KNE_NETNS_EXEC_IMAGE"
 )
+
+// DefaultNetnsExecImage is the KNE-owned init container image copied into
+// Nokia SR Linux pods so sidecar containers transparently enter the srbase-mgmt
+// network namespace without exposing netns plumbing in topo.proto.
+var DefaultNetnsExecImage = "us-west1-docker.pkg.dev/gep-kne/kne/netns-exec:lixinqi-test"
 
 var (
 	// ErrIncompatibleCliConn raised when an invalid scrapligo cli transport type is found.
@@ -317,7 +329,8 @@ func (n *Node) Create(ctx context.Context) error {
 			return fmt.Errorf("node %s failed to set line cards: %w", n.Name(), err)
 		}
 	}
-	hasSidecars, err := node.ApplySidecarPatchToUnstructured(srlMap, n.GetProto().GetConfig())
+	effectiveCfg := applyNokiaMgmtNetns(n.GetProto().GetConfig(), resolveNetnsExecImage())
+	hasSidecars, err := node.ApplySidecarPatchToUnstructured(srlMap, effectiveCfg)
 	if err != nil {
 		return fmt.Errorf("node %s failed to set sidecars: %w", n.Name(), err)
 	}
@@ -630,6 +643,81 @@ func component(slot int64, imm string) map[string]any {
 		c["type"] = imm
 	}
 	return c
+}
+
+// resolveNetnsExecImage returns the KNE-owned netns_exec init container image.
+func resolveNetnsExecImage() string {
+	if img := os.Getenv(netnsExecImageEnv); img != "" {
+		return img
+	}
+	return DefaultNetnsExecImage
+}
+
+// applyNokiaMgmtNetns transparently injects Nokia SR Linux srbase-mgmt
+// namespace plumbing (shareProcessNamespace, kne-bin emptyDir, copy-netns-exec
+// init container, and /kne-bin/netns_exec sidecar command wrapper) internally
+// inside KNE so users never have to declare netns init containers in topo.proto.
+func applyNokiaMgmtNetns(cfg *tpb.Config, netnsExecImage string) *tpb.Config {
+	if cfg == nil || len(cfg.GetSidecars()) == 0 || netnsExecImage == "" {
+		return cfg
+	}
+	out := proto.Clone(cfg).(*tpb.Config)
+	out.ShareProcessNamespace = true
+
+	hasKneBinVol := false
+	for _, v := range out.Volumes {
+		if v.GetName() == kneBinVolumeName {
+			hasKneBinVol = true
+			break
+		}
+	}
+	if !hasKneBinVol {
+		out.Volumes = append(out.Volumes, &tpb.Volume{
+			Name:     kneBinVolumeName,
+			EmptyDir: true,
+		})
+	}
+
+	hasCopyInit := false
+	for _, ic := range out.InitContainers {
+		if ic.GetName() == copyNetnsExecInitName {
+			hasCopyInit = true
+			break
+		}
+	}
+	if !hasCopyInit {
+		out.InitContainers = append(out.InitContainers, &tpb.Container{
+			Name:    copyNetnsExecInitName,
+			Image:   netnsExecImage,
+			Command: []string{"/netns_exec", "--copy-to=" + kneNetnsExecPath},
+			VolumeMounts: []*tpb.VolumeMount{
+				{Name: kneBinVolumeName, MountPath: kneBinMountPath},
+			},
+		})
+	}
+
+	prefix := []string{kneNetnsExecPath, "--exec_in_proc_netns=" + nokiaMgmtPIDName, "--"}
+	for _, sc := range out.Sidecars {
+		hasMount := false
+		for _, vm := range sc.VolumeMounts {
+			if vm.GetName() == kneBinVolumeName {
+				hasMount = true
+				break
+			}
+		}
+		if !hasMount {
+			sc.VolumeMounts = append(sc.VolumeMounts, &tpb.VolumeMount{
+				Name:      kneBinVolumeName,
+				MountPath: kneBinMountPath,
+				ReadOnly:  true,
+			})
+		}
+		sc.Privileged = true
+		if len(sc.Command) > 0 && sc.Command[0] != kneNetnsExecPath {
+			sc.Command = append(append([]string{}, prefix...), sc.Command...)
+		}
+	}
+	return out
 }
 
 func init() {
