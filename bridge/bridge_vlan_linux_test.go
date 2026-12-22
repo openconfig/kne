@@ -77,6 +77,7 @@ func TestVLANFromAuxdata(t *testing.T) {
 		{"no tag", auxdataCmsg(unix.TP_STATUS_USER, 0, 0), 0, 0, false},
 		{"tag with TPID", auxdataCmsg(unix.TP_STATUS_VLAN_VALID|unix.TP_STATUS_VLAN_TPID_VALID, 100, unix.ETH_P_8021AD), unix.ETH_P_8021AD, 100, true},
 		{"tag with TCI 0", auxdataCmsg(unix.TP_STATUS_VLAN_VALID|unix.TP_STATUS_VLAN_TPID_VALID, 0, unix.ETH_P_8021Q), unix.ETH_P_8021Q, 0, true},
+		{"tag without TP_STATUS_VLAN_TPID_VALID", auxdataCmsg(unix.TP_STATUS_VLAN_VALID, 100, 0), unix.ETH_P_8021Q, 100, true},
 		{"TCI without TP_STATUS_VLAN_VALID", auxdataCmsg(unix.TP_STATUS_USER, 7, 0), 0, 0, false},
 	}
 	for _, tt := range tests {

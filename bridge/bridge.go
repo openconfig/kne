@@ -214,7 +214,10 @@ func vlanFromAuxdata(oob []byte) (tpid, tci uint16, ok bool) {
 			return 0, 0, false
 		}
 		tci = binary.NativeEndian.Uint16(m.Data[16:18])
-		tpid = binary.NativeEndian.Uint16(m.Data[18:20])
+		tpid = unix.ETH_P_8021Q
+		if status&unix.TP_STATUS_VLAN_TPID_VALID != 0 {
+			tpid = binary.NativeEndian.Uint16(m.Data[18:20])
+		}
 		return tpid, tci, true
 	}
 	return 0, 0, false
