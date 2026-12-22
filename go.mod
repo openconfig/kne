@@ -3,8 +3,8 @@ module github.com/openconfig/kne
 go 1.26.8
 
 require (
-	cloud.google.com/go/cloudbuild v1.38.0
-	cloud.google.com/go/pubsub/v2 v2.9.0
+	cloud.google.com/go/cloudbuild v1.39.0
+	cloud.google.com/go/pubsub/v2 v2.10.0
 	github.com/aristanetworks/arista-ceoslab-operator/v2 v2.1.2
 	github.com/blang/semver v3.5.1+incompatible
 	github.com/distribution/reference v0.6.0
@@ -18,7 +18,7 @@ require (
 	github.com/open-traffic-generator/keng-operator v0.4.5
 	github.com/open-traffic-generator/snappi/gosnappi v1.73.0
 	github.com/openconfig/gnmi v0.14.1
-	github.com/openconfig/kne/third_party/meshnet v0.5.9
+	github.com/openconfig/kne/third_party/meshnet v0.5.10
 	github.com/openconfig/lemming/operator v0.2.9
 	github.com/openconfig/ondatra v0.15.4
 	github.com/pborman/uuid v1.2.1
