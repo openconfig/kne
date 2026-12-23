@@ -41,12 +41,14 @@ func (f fakeServerStream) Context() context.Context { return f.ctx }
 
 func TestParseAllowedPeerSAs(t *testing.T) {
 	tests := []struct {
-		name string
-		in   string
-		want []string
+		name    string
+		in      string
+		want    []string
+		wantErr bool
 	}{
 		{name: "empty", in: "", want: nil},
-		{name: "commas_and_spaces", in: " , , ", want: nil},
+		{name: "whitespace_only_fails_closed", in: "   ", wantErr: true},
+		{name: "commas_and_spaces_fails_closed", in: " , , ", wantErr: true},
 		{
 			name: "multiple_service_accounts",
 			in:   " sa1@example.iam.gserviceaccount.com , sa2@example.iam.gserviceaccount.com ",
@@ -56,7 +58,10 @@ func TestParseAllowedPeerSAs(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := parseAllowedPeerSAs(tc.in)
+			got, err := parseAllowedPeerSAs(tc.in)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("parseAllowedPeerSAs(%q) err = %v, wantErr = %t", tc.in, err, tc.wantErr)
+			}
 			if len(got) != len(tc.want) {
 				t.Fatalf("parseAllowedPeerSAs(%q) = %v, want %v", tc.in, got, tc.want)
 			}
@@ -70,7 +75,10 @@ func TestParseAllowedPeerSAs(t *testing.T) {
 }
 
 func TestControllerALTSAuthInterceptors(t *testing.T) {
-	allowed := parseAllowedPeerSAs("allowed-1@example.iam.gserviceaccount.com,allowed-2@example.iam.gserviceaccount.com")
+	allowed, err := parseAllowedPeerSAs("allowed-1@example.iam.gserviceaccount.com,allowed-2@example.iam.gserviceaccount.com")
+	if err != nil {
+		t.Fatalf("parseAllowedPeerSAs() failed: %v", err)
+	}
 	unary := altsAuthUnaryInterceptor(allowed)
 	stream := altsAuthStreamInterceptor(allowed)
 
