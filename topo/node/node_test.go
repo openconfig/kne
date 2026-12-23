@@ -1169,3 +1169,184 @@ func TestGetNodeLinks(t *testing.T) {
 		t.Errorf("GetNodeLinks() unexpected diff (-want +got):\n%s", s)
 	}
 }
+
+func TestNewServiceIndex(t *testing.T) {
+	t.Parallel()
+
+	svcNodePort := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-r1-nodeport",
+			Labels: map[string]string{"pod": "r1"},
+		},
+	}
+	svcLB := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-r1",
+			Labels: map[string]string{"pod": "r1"},
+		},
+	}
+	svcClusterIP := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-r1-clusterip",
+			Labels: map[string]string{"pod": "r1"},
+		},
+	}
+	svcOperator := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "service-op1",
+		},
+	}
+	svcEmptyPodLabel := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-empty-label",
+			Labels: map[string]string{"pod": ""},
+		},
+	}
+
+	tests := []struct {
+		name string
+		list *corev1.ServiceList
+		want *ServiceIndex
+	}{
+		{
+			name: "nil_list",
+			list: nil,
+			want: &ServiceIndex{
+				byPod:  map[string][]*corev1.Service{},
+				byName: map[string]*corev1.Service{},
+			},
+		},
+		{
+			name: "indexes_by_pod_sorted_and_by_name",
+			list: &corev1.ServiceList{
+				Items: []corev1.Service{
+					svcNodePort,
+					svcOperator,
+					svcClusterIP,
+					svcLB,
+					svcEmptyPodLabel,
+				},
+			},
+			want: &ServiceIndex{
+				byPod: map[string][]*corev1.Service{
+					"r1": {&svcLB, &svcClusterIP, &svcNodePort},
+				},
+				byName: map[string]*corev1.Service{
+					"service-r1":           &svcLB,
+					"service-r1-clusterip": &svcClusterIP,
+					"service-r1-nodeport":  &svcNodePort,
+					"service-op1":          &svcOperator,
+					"service-empty-label":  &svcEmptyPodLabel,
+				},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := NewServiceIndex(tc.list)
+			if diff := cmp.Diff(tc.want, got, cmp.AllowUnexported(ServiceIndex{})); diff != "" {
+				t.Errorf("%s: NewServiceIndex() diff (-want +got):\n%s", tc.name, diff)
+			}
+		})
+	}
+}
+
+func TestImplMatchServices(t *testing.T) {
+	t.Parallel()
+
+	svcR1LB := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-r1",
+			Labels: map[string]string{"pod": "r1"},
+		},
+	}
+	svcR1NodePort := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-r1-nodeport",
+			Labels: map[string]string{"pod": "r1"},
+		},
+	}
+	svcR1ClusterIP := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "service-r1-clusterip",
+			Labels: map[string]string{"pod": "r1"},
+		},
+	}
+	svcOperator := corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "service-op1",
+		},
+	}
+	idx := NewServiceIndex(&corev1.ServiceList{
+		Items: []corev1.Service{svcR1NodePort, svcR1ClusterIP, svcR1LB, svcOperator},
+	})
+
+	tests := []struct {
+		name     string
+		proto    *topopb.Node
+		idx      *ServiceIndex
+		wantSvcs []*corev1.Service
+		wantOK   bool
+	}{
+		{
+			name:   "empty_services",
+			proto:  &topopb.Node{Name: "r1"},
+			idx:    idx,
+			wantOK: true,
+		},
+		{
+			name: "nil_index",
+			proto: &topopb.Node{
+				Name:     "r1",
+				Services: map[uint32]*topopb.Service{22: {Name: "ssh"}},
+			},
+			idx:    nil,
+			wantOK: false,
+		},
+		{
+			name: "pod_label_multi_service_sorted",
+			proto: &topopb.Node{
+				Name:     "r1",
+				Services: map[uint32]*topopb.Service{22: {Name: "ssh"}},
+			},
+			idx:      idx,
+			wantSvcs: []*corev1.Service{&svcR1LB, &svcR1ClusterIP, &svcR1NodePort},
+			wantOK:   true,
+		},
+		{
+			name: "fallback_service_name_without_pod_label",
+			proto: &topopb.Node{
+				Name:     "op1",
+				Services: map[uint32]*topopb.Service{6030: {Name: "gnmi"}},
+			},
+			idx:      idx,
+			wantSvcs: []*corev1.Service{&svcOperator},
+			wantOK:   true,
+		},
+		{
+			name: "missing_service",
+			proto: &topopb.Node{
+				Name:     "missing1",
+				Services: map[uint32]*topopb.Service{22: {Name: "ssh"}},
+			},
+			idx:    idx,
+			wantOK: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			n := &Impl{Proto: tc.proto}
+			gotSvcs, gotOK := n.MatchServices(tc.idx)
+			if gotOK != tc.wantOK {
+				t.Errorf("(&Impl{Name: %q}).MatchServices(idx) ok = %v, want %v", tc.proto.GetName(), gotOK, tc.wantOK)
+			}
+			if diff := cmp.Diff(tc.wantSvcs, gotSvcs); diff != "" {
+				t.Errorf("(&Impl{Name: %q}).MatchServices(idx) services diff (-want +got):\n%s", tc.proto.GetName(), diff)
+			}
+		})
+	}
+}

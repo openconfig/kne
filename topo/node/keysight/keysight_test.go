@@ -8,6 +8,8 @@ import (
 	"github.com/openconfig/kne/topo/node"
 	"google.golang.org/protobuf/encoding/prototext"
 	"google.golang.org/protobuf/proto"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func TestNew(t *testing.T) {
@@ -68,5 +70,43 @@ func TestNew(t *testing.T) {
 				t.Fatalf("New() failed: got\n%swant\n%s", prototext.Format(n.GetProto()), prototext.Format(tt.want))
 			}
 		})
+	}
+}
+
+func TestMatchServicesOptOut(t *testing.T) {
+	t.Parallel()
+
+	raw, err := New(&node.Impl{
+		Namespace: "test",
+		Proto:     &tpb.Node{Name: "otg1"},
+	})
+	if err != nil {
+		t.Fatalf("New() failed: %v", err)
+	}
+	n, ok := raw.(*Node)
+	if !ok {
+		t.Fatalf("New() returned %T, want *keysight.Node", raw)
+	}
+
+	idx := node.NewServiceIndex(&corev1.ServiceList{
+		Items: []corev1.Service{
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:   "service-otg1-pod",
+					Labels: map[string]string{"pod": "otg1"},
+				},
+			},
+			{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "service-otg1",
+				},
+			},
+		},
+	})
+
+	var matcher node.ServiceMatcher = n
+	svcs, matched := matcher.MatchServices(idx)
+	if matched || svcs != nil {
+		t.Errorf("(*keysight.Node).MatchServices(idx) = (%v, %v), want (nil, false)", svcs, matched)
 	}
 }
