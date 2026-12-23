@@ -208,17 +208,15 @@ func vlanFromAuxdata(oob []byte) (tpid, tci uint16, ok bool) {
 		if m.Header.Level != unix.SOL_PACKET || m.Header.Type != unix.PACKET_AUXDATA || len(m.Data) < sizeofTpacketAuxdata {
 			continue
 		}
-		// struct tpacket_auxdata: status(4) len(4) snaplen(4) mac(2) net(2) vlan_tci(2) vlan_tpid(2).
-		status := binary.NativeEndian.Uint32(m.Data[0:4])
-		if status&unix.TP_STATUS_VLAN_VALID == 0 {
+		aux := (*unix.TpacketAuxdata)(unsafe.Pointer(&m.Data[0]))
+		if aux.Status&unix.TP_STATUS_VLAN_VALID == 0 {
 			return 0, 0, false
 		}
-		tci = binary.NativeEndian.Uint16(m.Data[16:18])
 		tpid = unix.ETH_P_8021Q
-		if status&unix.TP_STATUS_VLAN_TPID_VALID != 0 {
-			tpid = binary.NativeEndian.Uint16(m.Data[18:20])
+		if aux.Status&unix.TP_STATUS_VLAN_TPID_VALID != 0 {
+			tpid = aux.Vlan_tpid
 		}
-		return tpid, tci, true
+		return tpid, aux.Vlan_tci, true
 	}
 	return 0, 0, false
 }
