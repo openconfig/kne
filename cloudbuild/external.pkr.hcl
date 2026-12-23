@@ -128,6 +128,14 @@ build {
       "echo 'net.core.netdev_max_backlog = 10000\nnet.core.rmem_max = 16777216\nnet.core.wmem_max = 16777216\nnet.ipv4.neigh.default.gc_thresh1 = 8192\nnet.ipv4.neigh.default.gc_thresh2 = 32768\nnet.ipv4.neigh.default.gc_thresh3 = 65536\nnet.ipv6.neigh.default.gc_thresh1 = 8192\nnet.ipv6.neigh.default.gc_thresh2 = 32768\nnet.ipv6.neigh.default.gc_thresh3 = 65536' | sudo tee /etc/sysctl.d/99-kne.conf",
       "sudo sysctl --system",
       "sudo sysctl -p",
+      "sudo mkdir -p /etc/systemd/network /etc/udev/rules.d",
+      "printf '[Match]\\nName=mnvh-* mnvx-* vnm-*\\n\\n[Link]\\nUnmanaged=yes\\n' | sudo tee /etc/systemd/network/10-kne-unmanaged.network > /dev/null",
+      // Debian 12 ships systemd v252 (ID_NET_MANAGED_BY requires v255+), so override the stock
+      // rules in /etc/udev/rules.d to jump to each file's end label for meshnet interfaces.
+      "{ printf 'SUBSYSTEM==\"net\", KERNEL==\"mnvh-*|mnvx-*|vnm-*\", GOTO=\"net_setup_link_end\"\\n'; cat /lib/udev/rules.d/80-net-setup-link.rules; } | sudo tee /etc/udev/rules.d/80-net-setup-link.rules > /dev/null",
+      "{ printf 'SUBSYSTEM==\"net\", KERNEL==\"mnvh-*|mnvx-*|vnm-*\", GOTO=\"systemd_end\"\\n'; cat /lib/udev/rules.d/99-systemd.rules; } | sudo tee /etc/udev/rules.d/99-systemd.rules > /dev/null",
+      "if [ -f /lib/udev/rules.d/80-ifupdown.rules ]; then { printf 'SUBSYSTEM==\"net\", KERNEL==\"mnvh-*|mnvx-*|vnm-*\", GOTO=\"kne_ifupdown_end\"\\n'; cat /lib/udev/rules.d/80-ifupdown.rules; printf '\\nLABEL=\"kne_ifupdown_end\"\\n'; } | sudo tee /etc/udev/rules.d/80-ifupdown.rules > /dev/null; fi",
+      "sudo udevadm control --reload",
       "sudo mkdir -p /etc/containerd",
       "sudo containerd config default | sudo tee /etc/containerd/config.toml",
       // TODO: config.toml edits should be generated using a TOML parsing library.
@@ -218,6 +226,12 @@ build {
       "git --version && tree --version && gnmic version && gribic version && gnoic version",
       "test \"$(stat -c '%u:%g:%a' /tmp/kne)\" = '0:0:1777'",
       "test \"$(sysctl -n net.ipv4.neigh.default.gc_thresh3)\" = '65536' && test \"$(sysctl -n net.ipv6.neigh.default.gc_thresh3)\" = '65536'",
+      "test -s /etc/systemd/network/10-kne-unmanaged.network",
+      "grep -q 'GOTO=\"net_setup_link_end\"' /etc/udev/rules.d/80-net-setup-link.rules && grep -q 'LABEL=\"net_setup_link_end\"' /etc/udev/rules.d/80-net-setup-link.rules",
+      "grep -q 'GOTO=\"systemd_end\"' /etc/udev/rules.d/99-systemd.rules && grep -q 'LABEL=\"systemd_end\"' /etc/udev/rules.d/99-systemd.rules",
+      "if [ -f /etc/udev/rules.d/80-ifupdown.rules ]; then grep -q 'GOTO=\"kne_ifupdown_end\"' /etc/udev/rules.d/80-ifupdown.rules && grep -q 'LABEL=\"kne_ifupdown_end\"' /etc/udev/rules.d/80-ifupdown.rules; fi",
+      "sudo ip link add mnvh-pkr0 type veth peer name mnvx-pkr0 && sudo udevadm settle",
+      "UDEV_OUT=\"$(sudo udevadm test -a add /sys/class/net/mnvh-pkr0 2>&1 || true)\"; sudo ip link del mnvh-pkr0; echo \"$UDEV_OUT\" | grep -q 'INTERFACE=mnvh-pkr0' && ! echo \"$UDEV_OUT\" | grep -qE '\"net_setup_link\"|systemd-sysctl|ifupdown-hotplug|TAGS=.*:systemd:'",
     ]
   }
 }
