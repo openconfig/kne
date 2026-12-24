@@ -708,3 +708,54 @@ func TestLineCards(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyNokiaMgmtNetns(t *testing.T) {
+	t.Run("no sidecars leaves config unchanged", func(t *testing.T) {
+		in := &topopb.Config{Image: "srlinux:latest"}
+		got := applyNokiaMgmtNetns(in, "netns-exec:test")
+		if diff := cmp.Diff(in, got, protocmp.Transform()); diff != "" {
+			t.Errorf("applyNokiaMgmtNetns() mismatch (-want +got):\n%s", diff)
+		}
+	})
+
+	t.Run("sidecars get hidden srbase-mgmt netns plumbing without mutating input", func(t *testing.T) {
+		in := &topopb.Config{
+			Image: "srlinux:latest",
+			Sidecars: []*topopb.Container{{
+				Name:    "gribi-proxy",
+				Image:   "gribi-proxy:latest",
+				Command: []string{"./gribi_proxy", "-vendor=nokia"},
+			}},
+		}
+		got := applyNokiaMgmtNetns(in, "netns-exec:test")
+		if in.GetShareProcessNamespace() || len(in.GetInitContainers()) != 0 {
+			t.Fatalf("input config was mutated: %+v", in)
+		}
+		if !got.GetShareProcessNamespace() {
+			t.Errorf("expected ShareProcessNamespace=true")
+		}
+		if len(got.GetInitContainers()) != 1 || got.GetInitContainers()[0].GetName() != copyNetnsExecInitName {
+			t.Fatalf("expected 1 copy-netns-exec init container, got %+v", got.GetInitContainers())
+		}
+		wantCmd := []string{"/kne-bin/netns_exec", "--exec_in_proc_netns=sshd_config_mgmt", "--", "./gribi_proxy", "-vendor=nokia"}
+		if diff := cmp.Diff(wantCmd, got.GetSidecars()[0].GetCommand()); diff != "" {
+			t.Errorf("wrapped sidecar command mismatch (-want +got):\n%s", diff)
+		}
+		if !got.GetSidecars()[0].GetPrivileged() {
+			t.Errorf("expected sidecar Privileged=true for setns")
+		}
+		// Calling a second time must be idempotent.
+		got2 := applyNokiaMgmtNetns(got, "netns-exec:test")
+		if diff := cmp.Diff(got, got2, protocmp.Transform()); diff != "" {
+			t.Errorf("second applyNokiaMgmtNetns() not idempotent (-want +got):\n%s", diff)
+		}
+		obj := map[string]any{}
+		ok, err := node.ApplySidecarPatchToUnstructured(obj, got)
+		if err != nil || !ok {
+			t.Fatalf("ApplySidecarPatchToUnstructured() = (%v, %v), want (true, nil)", ok, err)
+		}
+		if _, found, _ := unstructured.NestedSlice(obj, "spec", "extraInitContainers"); !found {
+			t.Errorf("expected spec.extraInitContainers on unstructured Srlinux CR")
+		}
+	})
+}

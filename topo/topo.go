@@ -727,6 +727,10 @@ func (m *Manager) push(ctx context.Context) error {
 		log.Infof("Server Namespace: %+v", sNs)
 	}
 
+	if err := m.createTopologySecrets(ctx); err != nil {
+		return fmt.Errorf("failed to create topology secrets: %w", err)
+	}
+
 	if err := m.createMeshnetTopologies(ctx); err != nil {
 		return fmt.Errorf("failed to create meshnet topologies: %w", err)
 	}
@@ -1363,4 +1367,31 @@ func Load(path string) (*tpb.Topology, error) {
 		}
 	}
 	return t, nil
+}
+
+// createTopologySecrets creates any generic namespace-scoped Kubernetes Secrets
+// declared on topo.Topology.secrets before node Pods/CRDs are created.
+func (m *Manager) createTopologySecrets(ctx context.Context) error {
+	for _, s := range m.topo.GetSecrets() {
+		if s.GetName() == "" {
+			continue
+		}
+		sec := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      s.GetName(),
+				Namespace: m.topo.Name,
+			},
+			Data: s.GetData(),
+		}
+		if _, err := m.kClient.CoreV1().Secrets(m.topo.Name).Create(ctx, sec, metav1.CreateOptions{}); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				if _, err := m.kClient.CoreV1().Secrets(m.topo.Name).Update(ctx, sec, metav1.UpdateOptions{}); err != nil {
+					return fmt.Errorf("updating secret %q: %w", s.GetName(), err)
+				}
+				continue
+			}
+			return fmt.Errorf("creating secret %q: %w", s.GetName(), err)
+		}
+	}
+	return nil
 }
