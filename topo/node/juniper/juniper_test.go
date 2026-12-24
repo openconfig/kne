@@ -27,6 +27,7 @@ import (
 	scrapliutil "github.com/scrapli/scrapligo/util"
 	"google.golang.org/protobuf/testing/protocmp"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/watch"
@@ -623,6 +624,7 @@ func TestNew(t *testing.T) {
 					"/sbin/cevoCntrEntryPoint",
 				},
 				Env: map[string]string{
+					"CPTX_CHANNELIZED":        "1",
 					"JUNOS_EVOLVED_CONTAINER": "1",
 				},
 				EntryCommand: "kubectl exec -it pod1 -- cli",
@@ -701,6 +703,7 @@ func TestNew(t *testing.T) {
 					"/sbin/cevoCntrEntryPoint",
 				},
 				Env: map[string]string{
+					"CPTX_CHANNELIZED":        "1",
 					"JUNOS_EVOLVED_CONTAINER": "1",
 				},
 				EntryCommand: "kubectl exec -it pod1 -- cli",
@@ -779,6 +782,7 @@ func TestNew(t *testing.T) {
 					"/entrypoint.sh",
 				},
 				Env: map[string]string{
+					"CPTX_CHANNELIZED":        "1",
 					"JUNOS_EVOLVED_CONTAINER": "1",
 				},
 				EntryCommand: "kubectl exec -it pod1 -- cli",
@@ -846,6 +850,7 @@ func TestNew(t *testing.T) {
 					"/sbin/cevoCntrEntryPoint",
 				},
 				Env: map[string]string{
+					"CPTX_CHANNELIZED":        "1",
 					"JUNOS_EVOLVED_CONTAINER": "1",
 				},
 				EntryCommand: "kubectl exec -it  -- cli",
@@ -933,6 +938,72 @@ func TestDefaultNodeConstraints(t *testing.T) {
 
 			if constraints.Memory != tt.wantMemory {
 				t.Errorf("DefaultNodeConstraints() returned unexpected Memory: got %s, want %s", constraints.Memory, tt.wantMemory)
+			}
+		})
+	}
+}
+
+func TestCPTXChannelizedDefault(t *testing.T) {
+	tests := []struct {
+		name            string
+		model           string
+		env             map[string]string
+		want            string
+		wantPresent     bool
+		wantChannelized bool
+	}{
+		{
+			name:            "defaults to channelized",
+			model:           ModelCPTX,
+			want:            "1",
+			wantPresent:     true,
+			wantChannelized: true,
+		},
+		{
+			name:  "omits explicit zero",
+			model: ModelCPTX,
+			env:   map[string]string{"CPTX_CHANNELIZED": "0"},
+		},
+		{
+			name:            "preserves explicit one",
+			model:           ModelCPTX,
+			env:             map[string]string{"CPTX_CHANNELIZED": "1"},
+			want:            "1",
+			wantPresent:     true,
+			wantChannelized: true,
+		},
+		{
+			name:            "defaults ncptx to channelized",
+			model:           ModelNCPTX,
+			want:            "1",
+			wantPresent:     true,
+			wantChannelized: true,
+		},
+		{
+			name:  "omits explicit zero for ncptx",
+			model: ModelNCPTX,
+			env:   map[string]string{"CPTX_CHANNELIZED": "0"},
+		},
+		{
+			name:  "omits other false value",
+			model: ModelCPTX,
+			env:   map[string]string{"CPTX_CHANNELIZED": "3"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := defaults(&tpb.Node{
+				Model:  tt.model,
+				Config: &tpb.Config{Env: tt.env},
+			})
+			value, present := got.GetConfig().GetEnv()["CPTX_CHANNELIZED"]
+			if value != tt.want || present != tt.wantPresent {
+				t.Errorf("CPTX_CHANNELIZED = %q, want %q", value, tt.want)
+			}
+			n := &Node{Impl: &node.Impl{Proto: got}}
+			if channelized := n.isChannelized(); channelized != tt.wantChannelized {
+				t.Errorf("isChannelized() = %t, want %t", channelized, tt.wantChannelized)
 			}
 		})
 	}
@@ -1243,5 +1314,280 @@ fi
 		if !strings.Contains(got2, want) {
 			t.Errorf("default generated config missing %q\nGot:\n%s", want, got2)
 		}
+	}
+}
+func TestMapEthInterfaceToJuniperPort(t *testing.T) {
+	mappingRanges := []struct {
+		name              string
+		cosim             string
+		channelized       bool
+		firstEth          int
+		lastEth           int
+		firstPort         int
+		interfacesPerPort int
+	}{
+		{name: "BX/channelized", cosim: "BX", channelized: true, firstEth: 5, lastEth: 292, firstPort: 0, interfacesPerPort: 8},
+		{name: "BX/unchannelized", cosim: "BX", firstEth: 5, lastEth: 40, firstPort: 0, interfacesPerPort: 1},
+		{name: "BT/channelized/ports-0-3", cosim: "BT", channelized: true, firstEth: 5, lastEth: 36, firstPort: 0, interfacesPerPort: 8},
+		{name: "BT/channelized/port-4", cosim: "BT", channelized: true, firstEth: 37, lastEth: 40, firstPort: 4, interfacesPerPort: 4},
+		{name: "BT/channelized/port-6", cosim: "BT", channelized: true, firstEth: 41, lastEth: 44, firstPort: 6, interfacesPerPort: 4},
+		{name: "BT/channelized/ports-8-11", cosim: "BT", channelized: true, firstEth: 45, lastEth: 76, firstPort: 8, interfacesPerPort: 8},
+		{name: "BT/unchannelized", cosim: "BT", firstEth: 5, lastEth: 16, firstPort: 0, interfacesPerPort: 1},
+	}
+
+	mappingCount := 0
+	for _, mappingRange := range mappingRanges {
+		mappingRange := mappingRange
+		t.Run(mappingRange.name, func(t *testing.T) {
+			for ethNumber := mappingRange.firstEth; ethNumber <= mappingRange.lastEth; ethNumber++ {
+				offset := ethNumber - mappingRange.firstEth
+				port := mappingRange.firstPort + offset/mappingRange.interfacesPerPort
+				want := fmt.Sprintf("et-0/0/%d", port)
+				if mappingRange.channelized {
+					want += fmt.Sprintf(":%d", offset%mappingRange.interfacesPerPort)
+				}
+
+				ethInterface := fmt.Sprintf("eth%d", ethNumber)
+				got, err := MapEthInterfaceToJuniperPort(mappingRange.cosim, mappingRange.channelized, ethInterface)
+				if err != nil {
+					t.Errorf("MapEthInterfaceToJuniperPort(%q) error = %v", ethInterface, err)
+					continue
+				}
+				if got != want {
+					t.Errorf("%s -> %s, want %s", ethInterface, got, want)
+				}
+				t.Logf("%s -> %s", ethInterface, got)
+				mappingCount++
+			}
+		})
+	}
+	if mappingCount != 408 {
+		t.Fatalf("tested %d mappings, want 408", mappingCount)
+	}
+
+	invalidInputs := []struct {
+		name        string
+		cosim       string
+		channelized bool
+		eth         string
+	}{
+		{name: "BT channel out of range", cosim: "BT", channelized: true, eth: "eth77"},
+		{name: "invalid interface", cosim: "BX", channelized: true, eth: "ethx"},
+	}
+	for _, tt := range invalidInputs {
+		t.Run(tt.name, func(t *testing.T) {
+			if _, err := MapEthInterfaceToJuniperPort(tt.cosim, tt.channelized, tt.eth); err == nil {
+				t.Errorf("MapEthInterfaceToJuniperPort(%q) error = nil, want an error", tt.eth)
+			}
+		})
+	}
+}
+
+func TestFixInterfacesLeavesNonDataPortsUntouched(t *testing.T) {
+	nodeImpl, err := New(&node.Impl{Proto: &tpb.Node{
+		Config: &tpb.Config{Env: map[string]string{
+			"CPTX_COSIM":       "BX",
+			"CPTX_CHANNELIZED": "1",
+		}},
+		Interfaces: map[string]*tpb.Interface{
+			"eth1": {Name: "management0"},
+			"eth5": {Name: "stale-name"},
+		},
+	}})
+	if err != nil {
+		t.Fatalf("New() unexpected error = %v", err)
+	}
+	interfaces := nodeImpl.GetProto().GetInterfaces()
+	if got := interfaces["eth1"].GetName(); got != "management0" {
+		t.Errorf("eth1 name = %q, want unchanged management0", got)
+	}
+	if got := interfaces["eth5"].GetName(); got != "et-0/0/0:0" {
+		t.Errorf("eth5 name = %q, want et-0/0/0:0", got)
+	}
+}
+func TestCreateMapsInterfacesAndCreatesBTUnchan(t *testing.T) {
+	checkNCPTXPodCreation(t, map[string]string{
+		"CPTX_COSIM":       "BT",
+		"CPTX_CHANNELIZED": "0",
+	}, map[string]string{
+		"eth5":  "et-0/0/0",
+		"eth6":  "et-0/0/1",
+		"eth16": "et-0/0/11",
+	}, false)
+}
+
+func TestCreateMapsInterfacesAndCreatesBTChan(t *testing.T) {
+	checkNCPTXPodCreation(t, map[string]string{
+		"CPTX_COSIM": "BT",
+	}, map[string]string{
+		"eth5":  "et-0/0/0:0",
+		"eth37": "et-0/0/4:0",
+		"eth40": "et-0/0/4:3",
+		"eth41": "et-0/0/6:0",
+		"eth44": "et-0/0/6:3",
+		"eth45": "et-0/0/8:0",
+		"eth76": "et-0/0/11:7",
+	}, true)
+}
+
+func TestCreateMapsInterfacesAndCreatesBXUnchan(t *testing.T) {
+	checkNCPTXPodCreation(t, map[string]string{
+		"CPTX_COSIM":       "BX",
+		"CPTX_CHANNELIZED": "0",
+	}, map[string]string{
+		"eth5":  "et-0/0/0",
+		"eth6":  "et-0/0/1",
+		"eth40": "et-0/0/35",
+	}, false)
+}
+
+func TestCreateMapsInterfacesAndCreatesBXChan(t *testing.T) {
+	checkNCPTXPodCreation(t, map[string]string{
+		"CPTX_COSIM":       "BX",
+		"CPTX_CHANNELIZED": "1",
+	}, map[string]string{
+		"eth5":   "et-0/0/0:0",
+		"eth12":  "et-0/0/0:7",
+		"eth13":  "et-0/0/1:0",
+		"eth292": "et-0/0/35:7",
+	}, true)
+}
+
+func checkNCPTXPodCreation(t *testing.T, env map[string]string, wantInterfaces map[string]string, wantChannelized bool) {
+	t.Helper()
+	client := fake.NewSimpleClientset()
+	wantCOSIM := env["CPTX_COSIM"]
+	interfaces := make(map[string]*tpb.Interface, len(wantInterfaces))
+	for ethInterface := range wantInterfaces {
+		interfaces[ethInterface] = &tpb.Interface{Name: "stale-name"}
+	}
+	ni := &node.Impl{
+		KubeClient: client,
+		Namespace:  "test",
+		Proto: &tpb.Node{
+			Name:       "ncptx",
+			Model:      ModelNCPTX,
+			Vendor:     tpb.Vendor_JUNIPER,
+			Config:     &tpb.Config{Env: env},
+			Interfaces: interfaces,
+		},
+	}
+	n, err := New(ni)
+	if err != nil {
+		t.Fatalf("New() unexpected error = %v", err)
+	}
+	for ethInterface, want := range wantInterfaces {
+		if got := ni.GetProto().GetInterfaces()[ethInterface].GetName(); got != want {
+			t.Errorf("after New(): %s -> %s, want %s", ethInterface, got, want)
+		}
+	}
+	if err := n.Create(context.Background()); err != nil {
+		t.Fatalf("Create() unexpected error = %v", err)
+	}
+	pod, err := client.CoreV1().Pods("test").Get(context.Background(), "ncptx", metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("created pod not found: %v", err)
+	}
+	if pod.Name != "ncptx" || pod.Namespace != "test" {
+		t.Errorf("pod identity = %s/%s, want test/ncptx", pod.Namespace, pod.Name)
+	}
+	if len(pod.Spec.Containers) != 1 {
+		t.Fatalf("pod has %d containers, want 1", len(pod.Spec.Containers))
+	}
+	podEnv := make(map[string]string)
+	for _, entry := range pod.Spec.Containers[0].Env {
+		podEnv[entry.Name] = entry.Value
+	}
+	if got := podEnv["CPTX_COSIM"]; got != wantCOSIM {
+		t.Errorf("pod CPTX_COSIM = %q, want %q", got, wantCOSIM)
+	}
+	value, present := podEnv["CPTX_CHANNELIZED"]
+	if wantChannelized {
+		if !present || value != "1" {
+			t.Errorf("pod CPTX_CHANNELIZED = %q (present=%t), want 1", value, present)
+		}
+	} else if present {
+		t.Errorf("pod CPTX_CHANNELIZED = %q, want entry absent", value)
+	}
+	if got := podEnv["JUNOS_EVOLVED_CONTAINER"]; got != "1" {
+		t.Errorf("pod JUNOS_EVOLVED_CONTAINER = %q, want 1", got)
+	}
+	for ethInterface, want := range wantInterfaces {
+		if got := ni.GetProto().GetInterfaces()[ethInterface].GetName(); got != want {
+			t.Errorf("after Create(): %s -> %s, want %s", ethInterface, got, want)
+		}
+	}
+}
+
+func TestCreateResourceEnvPrecedence(t *testing.T) {
+	tests := []struct {
+		name       string
+		env        map[string]string
+		wantCPU    string
+		wantMemory string
+	}{
+		{
+			name: "explicit config env takes precedence",
+			env: map[string]string{
+				"CPTX_CPU_LIMIT":    "9000m",
+				"CPTX_MEMORY_LIMIT": "12Gi",
+			},
+			wantCPU:    "9000m",
+			wantMemory: "12Gi",
+		},
+		{
+			name:       "constraints provide fallback",
+			env:        map[string]string{},
+			wantCPU:    "2100m",
+			wantMemory: "5Gi",
+		},
+	}
+
+	for i, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			client := fake.NewSimpleClientset()
+			ni := &node.Impl{
+				KubeClient: client,
+				Namespace:  "test",
+				Proto: &tpb.Node{
+					Name:   fmt.Sprintf("resource-node-%d", i),
+					Model:  ModelNCPTX,
+					Vendor: tpb.Vendor_JUNIPER,
+					Constraints: map[string]string{
+						"cpu":    "2100m",
+						"memory": "5Gi",
+					},
+					Config: &tpb.Config{Env: tt.env},
+				},
+			}
+			n, err := New(ni)
+			if err != nil {
+				t.Fatalf("New() unexpected error = %v", err)
+			}
+			if err := n.Create(context.Background()); err != nil {
+				t.Fatalf("Create() unexpected error = %v", err)
+			}
+			pod, err := client.CoreV1().Pods("test").Get(context.Background(), ni.GetProto().GetName(), metav1.GetOptions{})
+			if err != nil {
+				t.Fatalf("created pod not found: %v", err)
+			}
+			gotEnv := make(map[string]string, len(pod.Spec.Containers[0].Env))
+			for _, env := range pod.Spec.Containers[0].Env {
+				gotEnv[env.Name] = env.Value
+			}
+			if got := gotEnv["CPTX_CPU_LIMIT"]; got != tt.wantCPU {
+				t.Errorf("CPTX_CPU_LIMIT = %q, want %q", got, tt.wantCPU)
+			}
+			if got := gotEnv["CPTX_MEMORY_LIMIT"]; got != tt.wantMemory {
+				t.Errorf("CPTX_MEMORY_LIMIT = %q, want %q", got, tt.wantMemory)
+			}
+			requests := pod.Spec.Containers[0].Resources.Requests
+			if got, want := requests[corev1.ResourceCPU], resource.MustParse(tt.wantCPU); got.Cmp(want) != 0 {
+				t.Errorf("CPU request = %s, want %s", got.String(), want.String())
+			}
+			if got, want := requests[corev1.ResourceMemory], resource.MustParse(tt.wantMemory); got.Cmp(want) != 0 {
+				t.Errorf("memory request = %s, want %s", got.String(), want.String())
+			}
+		})
 	}
 }
