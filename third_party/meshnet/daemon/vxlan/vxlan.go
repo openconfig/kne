@@ -375,7 +375,8 @@ func ReconcilePodLinks(topoNs, podName, netNS string, specs []LinkSpec) error {
 		}
 
 		// Ensure bidirectional tc mirred redirect between hostVethName and hostVxName.
-		if err := ensureTCBidirectionalRedirect(vxhLink, vxLink); err != nil {
+		vxhFresh := !adopted && !resumingTemp
+		if err := ensureTCBidirectionalRedirect(vxhLink, vxLink, vxhFresh, vxCreated); err != nil {
 			return fmt.Errorf("failed to wire tc redirect %s <-> %s: %w", hostVethName, hostVxName, err)
 		}
 
@@ -516,11 +517,11 @@ func ensureHostVxlan(name string, parentIndex int, peerIP net.IP, vni, requested
 
 // ensureTCBidirectionalRedirect attaches clsact + matchall mirred egress redirect
 // filters in both directions between a and b.
-func ensureTCBidirectionalRedirect(a, b netlink.Link) error {
-	if err := ensureTCRedirect(a, b); err != nil {
+func ensureTCBidirectionalRedirect(a, b netlink.Link, aFresh, bFresh bool) error {
+	if err := ensureTCRedirect(a, b, aFresh); err != nil {
 		return err
 	}
-	return ensureTCRedirect(b, a)
+	return ensureTCRedirect(b, a, bFresh)
 }
 
 func listIngressFilters(link netlink.Link) ([]netlink.Filter, error) {
@@ -539,7 +540,7 @@ func listIngressFilters(link netlink.Link) ([]netlink.Filter, error) {
 	return nil, lastErr
 }
 
-func ensureTCRedirect(src, dst netlink.Link) error {
+func ensureTCRedirect(src, dst netlink.Link, fresh bool) error {
 	qdisc := &netlink.GenericQdisc{
 		QdiscAttrs: netlink.QdiscAttrs{
 			LinkIndex: src.Attrs().Index,
@@ -548,6 +549,32 @@ func ensureTCRedirect(src, dst netlink.Link) error {
 		},
 		QdiscType: "clsact",
 	}
+	filter := &netlink.MatchAll{
+		FilterAttrs: netlink.FilterAttrs{
+			LinkIndex: src.Attrs().Index,
+			Parent:    netlink.HANDLE_MIN_INGRESS,
+			Handle:    1,
+			Priority:  1,
+			Protocol:  unix.ETH_P_ALL,
+		},
+		Actions: []netlink.Action{
+			&netlink.MirredAction{
+				ActionAttrs:  netlink.ActionAttrs{Action: netlink.TC_ACT_STOLEN},
+				MirredAction: netlink.TCA_EGRESS_REDIR,
+				Ifindex:      dst.Attrs().Index,
+			},
+		},
+	}
+
+	// Fast path for freshly created devices: skip FilterList dump.
+	if fresh {
+		if err := netlink.QdiscAdd(qdisc); err == nil {
+			if err := netlink.FilterAdd(filter); err == nil {
+				return nil
+			}
+		}
+	}
+
 	if err := netlink.QdiscReplace(qdisc); err != nil {
 		return fmt.Errorf("clsact qdisc on %s: %w", src.Attrs().Name, err)
 	}
@@ -579,22 +606,6 @@ func ensureTCRedirect(src, dst netlink.Link) error {
 		return nil
 	}
 
-	filter := &netlink.MatchAll{
-		FilterAttrs: netlink.FilterAttrs{
-			LinkIndex: src.Attrs().Index,
-			Parent:    netlink.HANDLE_MIN_INGRESS,
-			Handle:    1,
-			Priority:  1,
-			Protocol:  unix.ETH_P_ALL,
-		},
-		Actions: []netlink.Action{
-			&netlink.MirredAction{
-				ActionAttrs:  netlink.ActionAttrs{Action: netlink.TC_ACT_STOLEN},
-				MirredAction: netlink.TCA_EGRESS_REDIR,
-				Ifindex:      dst.Attrs().Index,
-			},
-		},
-	}
 	if err := netlink.FilterAdd(filter); err != nil {
 		return fmt.Errorf("matchall mirred filter %s -> %s: %w", src.Attrs().Name, dst.Attrs().Name, err)
 	}
