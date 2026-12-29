@@ -838,6 +838,42 @@ func (m *Meshnet) runReconcileWorker(ctx context.Context) {
 	}
 }
 
+// isLocalPod reports whether topo is active and scheduled on this node (or all nodes when m.nodeIP is empty).
+func (m *Meshnet) isLocalPod(topo *unstructured.Unstructured) bool {
+	if topo == nil {
+		return false
+	}
+	srcIP, _, active := isPodActive(topo)
+	return active && (m.nodeIP == "" || srcIP == m.nodeIP)
+}
+
+func (m *Meshnet) handleTopologyUpsert(topo *unstructured.Unstructured) {
+	if topo == nil {
+		return
+	}
+	ns := topo.GetNamespace()
+	name := topo.GetName()
+	key := fmt.Sprintf("%s/%s", ns, name)
+
+	var wasLocal bool
+	if m.topoCache != nil {
+		wasLocal = m.isLocalPod(m.topoCache.Get(ns, name))
+		m.topoCache.Put(topo)
+	}
+	if m.isLocalPod(topo) || wasLocal {
+		m.enqueueReconcile(key)
+	}
+	if m.topoCache == nil {
+		return
+	}
+	for _, depKey := range m.topoCache.GetDependents(ns, name) {
+		depNS, depName := parseKey(depKey)
+		if m.isLocalPod(m.topoCache.Get(depNS, depName)) {
+			m.enqueueReconcile(depKey)
+		}
+	}
+}
+
 func (m *Meshnet) RunControllerLoop(ctx context.Context) {
 	mnetdLogger.Infof("Starting Topology controller loop")
 	if m.topoCache == nil {
@@ -859,56 +895,14 @@ func (m *Meshnet) RunControllerLoop(ctx context.Context) {
 				if err != nil || topo == nil {
 					return
 				}
-				ns := topo.GetNamespace()
-				name := topo.GetName()
-				key := fmt.Sprintf("%s/%s", ns, name)
-
-				prevSrcIP, _, prevActive := isPodActive(m.topoCache.Get(ns, name))
-				wasLocal := prevActive && (m.nodeIP == "" || prevSrcIP == m.nodeIP)
-
-				m.topoCache.Put(topo)
-				srcIP, _, active := isPodActive(topo)
-				isLocal := active && (m.nodeIP == "" || srcIP == m.nodeIP)
-				if isLocal || wasLocal {
-					m.enqueueReconcile(key)
-				}
-				for _, depKey := range m.topoCache.GetDependents(ns, name) {
-					depNS, depName := parseKey(depKey)
-					if depTopo := m.topoCache.Get(depNS, depName); depTopo != nil {
-						depSrcIP, _, depActive := isPodActive(depTopo)
-						if depActive && (m.nodeIP == "" || depSrcIP == m.nodeIP) {
-							m.enqueueReconcile(depKey)
-						}
-					}
-				}
+				m.handleTopologyUpsert(topo)
 			},
 			UpdateFunc: func(oldObj, newObj interface{}) {
 				topo, err := toUnstructured(newObj)
 				if err != nil || topo == nil {
 					return
 				}
-				ns := topo.GetNamespace()
-				name := topo.GetName()
-				key := fmt.Sprintf("%s/%s", ns, name)
-
-				prevSrcIP, _, prevActive := isPodActive(m.topoCache.Get(ns, name))
-				wasLocal := prevActive && (m.nodeIP == "" || prevSrcIP == m.nodeIP)
-
-				m.topoCache.Put(topo)
-				srcIP, _, active := isPodActive(topo)
-				isLocal := active && (m.nodeIP == "" || srcIP == m.nodeIP)
-				if isLocal || wasLocal {
-					m.enqueueReconcile(key)
-				}
-				for _, depKey := range m.topoCache.GetDependents(ns, name) {
-					depNS, depName := parseKey(depKey)
-					if depTopo := m.topoCache.Get(depNS, depName); depTopo != nil {
-						depSrcIP, _, depActive := isPodActive(depTopo)
-						if depActive && (m.nodeIP == "" || depSrcIP == m.nodeIP) {
-							m.enqueueReconcile(depKey)
-						}
-					}
-				}
+				m.handleTopologyUpsert(topo)
 			},
 			DeleteFunc: func(obj interface{}) {
 				if tombstone, ok := obj.(cache.DeletedFinalStateUnknown); ok {
@@ -1000,35 +994,13 @@ func (m *Meshnet) RunControllerLoop(ctx context.Context) {
 					continue
 				}
 
-				ns := topo.GetNamespace()
-				name := topo.GetName()
-				key := fmt.Sprintf("%s/%s", ns, name)
-
 				switch event.Type {
 				case watch.Added, watch.Modified:
-					prevSrcIP, _, prevActive := isPodActive(m.topoCache.Get(ns, name))
-					wasLocal := prevActive && (m.nodeIP == "" || prevSrcIP == m.nodeIP)
-
-					m.topoCache.Put(topo)
-					srcIP, _, active := isPodActive(topo)
-					isLocal := active && (m.nodeIP == "" || srcIP == m.nodeIP)
-					if isLocal || wasLocal {
-						m.enqueueReconcile(key)
-					}
-
-					dependents := m.topoCache.GetDependents(ns, name)
-					for _, depKey := range dependents {
-						depNS, depName := parseKey(depKey)
-						depTopo := m.topoCache.Get(depNS, depName)
-						if depTopo != nil {
-							depSrcIP, _, depActive := isPodActive(depTopo)
-							if depActive && (m.nodeIP == "" || depSrcIP == m.nodeIP) {
-								m.enqueueReconcile(depKey)
-							}
-						}
-					}
+					m.handleTopologyUpsert(topo)
 
 				case watch.Deleted:
+					ns := topo.GetNamespace()
+					name := topo.GetName()
 					dependents := m.topoCache.GetDependents(ns, name)
 					m.topoCache.Delete(ns, name)
 					_ = m.CleanupPodLinks(ctx, topo)
