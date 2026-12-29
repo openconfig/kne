@@ -490,3 +490,64 @@ func TestCleanupRemovedPodLinks_DoesNotDeleteContainerInterfaces(t *testing.T) {
 	m.cleanupRemovedPodLinks(context.Background(), pod, "/proc/self/ns/net", desiredLinks)
 }
 
+func TestHandleTopologyUpsert_EnqueuesDeactivatedAndMigratedLocalPod(t *testing.T) {
+	InitLogger()
+
+	tests := []struct {
+		name       string
+		initial    *unstructured.Unstructured
+		updated    *unstructured.Unstructured
+		wantQueued bool
+	}{
+		{
+			name:       "local pod becomes inactive",
+			initial:    createFakePodTopology("p1", "default", "10.0.0.1", "/proc/1/ns/net", []string{"p2"}),
+			updated:    createFakePodTopology("p1", "default", "", "", []string{"p2"}),
+			wantQueued: true,
+		},
+		{
+			name:       "local pod migrates to another node",
+			initial:    createFakePodTopology("p1", "default", "10.0.0.1", "/proc/1/ns/net", []string{"p2"}),
+			updated:    createFakePodTopology("p1", "default", "10.0.0.2", "/proc/2/ns/net", []string{"p2"}),
+			wantQueued: true,
+		},
+		{
+			name:       "remote pod stays remote",
+			initial:    createFakePodTopology("p1", "default", "10.0.0.2", "/proc/2/ns/net", []string{"p2"}),
+			updated:    createFakePodTopology("p1", "default", "10.0.0.3", "/proc/3/ns/net", []string{"p2"}),
+			wantQueued: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &Meshnet{
+				nodeIP:         "10.0.0.1",
+				topoCache:      NewTopologyCache(),
+				reconcileQueue: NewReconcileQueue(10 * time.Millisecond),
+			}
+			m.topoCache.Put(tc.initial)
+			m.handleTopologyUpsert(tc.updated)
+
+			if tc.wantQueued {
+				select {
+				case <-m.reconcileQueue.notifyChan:
+				case <-time.After(200 * time.Millisecond):
+					t.Fatalf("timed out waiting for reconcile queue notification")
+				}
+				isFull, keys := m.reconcileQueue.Drain()
+				if isFull || len(keys) != 1 || keys[0] != "default/p1" {
+					t.Fatalf("expected [default/p1], got isFull=%t keys=%v", isFull, keys)
+				}
+				return
+			}
+
+			select {
+			case <-m.reconcileQueue.notifyChan:
+				_, keys := m.reconcileQueue.Drain()
+				t.Fatalf("expected no reconcile queued, got keys=%v", keys)
+			case <-time.After(40 * time.Millisecond):
+			}
+		})
+	}
+}
