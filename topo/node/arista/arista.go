@@ -36,6 +36,10 @@ import (
 	"google.golang.org/protobuf/proto"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic"
 	log "k8s.io/klog/v2"
 
 	ceos "github.com/aristanetworks/arista-ceoslab-operator/v2/api/v1alpha1"
@@ -51,7 +55,12 @@ var (
 	ErrIncompatibleCliConn = errors.New("incompatible cli connection in use")
 	// Function to get client, by default this is a proper client. This can be set to a fake
 	// for unit testing.
-	newClient          = ceosclient.NewForConfig
+	newClient = ceosclient.NewForConfig
+	ceosGVR   = schema.GroupVersionResource{
+		Group:    "ceoslab.arista.com",
+		Version:  "v1alpha1",
+		Resource: "ceoslabdevices",
+	}
 	defaultConstraints = node.Constraints{
 		CPU:    "500m", // 500 milliCPUs
 		Memory: "1Gi",  // 1 GB RAM
@@ -317,7 +326,33 @@ func (n *Node) CreateCRD(ctx context.Context) error {
 			device.Spec.WaitForAgents = waitForAgents
 		}
 	}
-	// Post to k8s
+	// Post to k8s. When generic sidecars are configured, use the unstructured
+	// dynamic client so KNE does not depend on an arista-ceoslab-operator Go API
+	// version that defines extraContainers/extraVolumes/shareProcessNamespace.
+	if _, hasSidecars := node.BuildSidecarPatch(config); hasSidecars {
+		devMap, err := runtime.DefaultUnstructuredConverter.ToUnstructured(device)
+		if err != nil {
+			return err
+		}
+		if _, err := node.ApplySidecarPatchToUnstructured(devMap, config); err != nil {
+			return err
+		}
+		dynClient, err := dynamic.NewForConfig(n.RestConfig)
+		if err != nil {
+			return err
+		}
+		created, err := dynClient.Resource(ceosGVR).Namespace(n.Namespace).Create(ctx, &unstructured.Unstructured{Object: devMap}, metav1.CreateOptions{})
+		if err != nil {
+			return err
+		}
+		if len(config.GetSidecars()) > 0 {
+			if _, found, _ := unstructured.NestedSlice(created.Object, "spec", "extraContainers"); !found {
+				log.Warningf("Node %s: the installed arista-ceoslab-operator CRD does not support spec.extraContainers; sidecars were pruned", n.Name())
+			}
+		}
+		log.Infof("Created CEosLabDevice CRD (with sidecars) for node: %v", n.Name())
+		return nil
+	}
 	client, err := newClient(n.RestConfig)
 	if err != nil {
 		return err
