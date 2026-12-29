@@ -320,6 +320,12 @@ func (n *Node) Services(ctx context.Context) ([]*corev1.Service, error) {
 	return svcs, nil
 }
 
+// MatchServices opts out of namespace-wide ServiceIndex matching because
+// Keysight nodes discover their services through the IxiaTG CRD status.
+func (*Node) MatchServices(*node.ServiceIndex) ([]*corev1.Service, bool) {
+	return nil, false
+}
+
 func (n *Node) Status(ctx context.Context) (node.Status, error) {
 	state := node.StatusFailed
 	var err error

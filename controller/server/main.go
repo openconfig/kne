@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -61,6 +62,7 @@ var (
 	reportUsage          = flag.Bool("report_usage", false, "Whether to reporting anonymous usage metrics")
 	reportUsageProjectID = flag.String("report_usage_project_id", "", "Project to report anonymous usage metrics to")
 	reportUsageTopicID   = flag.String("report_usage_topic_id", "", "Topic to report anonymous usage metrics to")
+	allowedPeerSAsFlag   = flag.String("allowed_peer_service_accounts", "", "Comma-separated list of ALTS peer service accounts allowed to connect. If empty, all ALTS peers are allowed.")
 )
 
 func init() {
@@ -636,6 +638,42 @@ func validatePath(path string) (string, error) {
 	return path, nil
 }
 
+func parseAllowedPeerSAs(csv string) ([]string, error) {
+	if csv == "" {
+		return nil, nil
+	}
+	var sas []string
+	for _, raw := range strings.Split(csv, ",") {
+		if sa := strings.TrimSpace(raw); sa != "" {
+			sas = append(sas, sa)
+		}
+	}
+	if len(sas) == 0 {
+		return nil, fmt.Errorf("no non-empty service accounts specified")
+	}
+	return sas, nil
+}
+
+func altsAuthUnaryInterceptor(allowedSAs []string) grpc.UnaryServerInterceptor {
+	return func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+		if err := alts.ClientAuthorizationCheck(ctx, allowedSAs); err != nil {
+			log.Warningf("ALTS peer authorization denied for %s: %v", info.FullMethod, err)
+			return nil, err
+		}
+		return handler(ctx, req)
+	}
+}
+
+func altsAuthStreamInterceptor(allowedSAs []string) grpc.StreamServerInterceptor {
+	return func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+		if err := alts.ClientAuthorizationCheck(ss.Context(), allowedSAs); err != nil {
+			log.Warningf("ALTS peer authorization denied for %s: %v", info.FullMethod, err)
+			return err
+		}
+		return handler(srv, ss)
+	}
+}
+
 func main() {
 	flag.Parse()
 	addr := fmt.Sprintf(":%d", *port)
@@ -644,7 +682,7 @@ func main() {
 		log.Fatalf("failed to listen: %v", err)
 	}
 	creds := alts.NewServerCreds(alts.DefaultServerOptions())
-	s := grpc.NewServer(
+	opts := []grpc.ServerOption{
 		grpc.Creds(creds),
 		grpc.KeepaliveEnforcementPolicy(keepalive.EnforcementPolicy{
 			PermitWithoutStream: true,
@@ -652,7 +690,19 @@ func main() {
 		}),
 		grpc.MaxRecvMsgSize(math.MaxInt32),
 		grpc.MaxSendMsgSize(math.MaxInt32),
-	)
+	}
+	allowedSAs, err := parseAllowedPeerSAs(*allowedPeerSAsFlag)
+	if err != nil {
+		log.Fatalf("invalid --allowed_peer_service_accounts: %v", err)
+	}
+	if len(allowedSAs) > 0 {
+		log.Infof("Enforcing ALTS peer authorization for %v", allowedSAs)
+		opts = append(opts,
+			grpc.UnaryInterceptor(altsAuthUnaryInterceptor(allowedSAs)),
+			grpc.StreamInterceptor(altsAuthStreamInterceptor(allowedSAs)),
+		)
+	}
+	s := grpc.NewServer(opts...)
 	cpb.RegisterTopologyManagerServer(s, newServer())
 	log.Infof("Controller server listening at %v", lis.Addr())
 	if err := s.Serve(lis); err != nil {

@@ -17,6 +17,9 @@ import (
 const (
 	dockerConfigEnvVar = "DOCKER_CONFIG"
 	kubeletConfigPath  = "/var/lib/kubelet/config.json"
+	// externalLoadBalancerSuffix ends the name of the haproxy container that
+	// kind puts in front of clusters with more than one control-plane node.
+	externalLoadBalancerSuffix = "-external-load-balancer"
 )
 
 var (
@@ -57,23 +60,35 @@ func clusterKindName() (string, error) {
 	return matches[1], nil
 }
 
-func clusterKindNodes() ([]string, error) {
+// clusterKindNodes returns the name of the current kind cluster and the
+// names of its node containers. It leaves out the external load balancer
+// that kind creates for clusters with more than one control-plane node,
+// since that container does not run kubelet. It returns an empty slice, not
+// an error, when the cluster has no nodes.
+func clusterKindNodes() (string, []string, error) {
 	name, err := clusterKindName()
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	out, err := run.OutCommand("kind", "get", "nodes", "--name", name)
 	if err != nil {
-		return nil, err
+		return "", nil, fmt.Errorf("failed to list kind nodes: %w: %s", err, strings.TrimSpace(string(out)))
 	}
-	if len(out) == 0 {
-		return []string{}, nil
-	}
+	// kind prints one node name per line. The output also holds anything kind
+	// logs to stderr, such as `No kind nodes found for cluster "kne".`
 	nodes := []string{}
-	for _, n := range strings.Split(string(out), " ") {
-		nodes = append(nodes, strings.TrimSuffix(n, "\n"))
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		// Node names never contain spaces; skip any informational output.
+		if line == "" || strings.ContainsAny(line, " \t") {
+			continue
+		}
+		if strings.HasSuffix(line, externalLoadBalancerSuffix) {
+			continue
+		}
+		nodes = append(nodes, line)
 	}
-	return nodes, nil
+	return name, nodes, nil
 }
 
 func SetupGARAccess(ctx context.Context, registries []string) error {
@@ -112,9 +127,12 @@ func SetupGARAccess(ctx context.Context, registries []string) error {
 	}
 	// Copy the new docker config to each node and restart kubelet so it
 	// picks up the new config that contains the embedded credentials.
-	nodes, err := clusterKindNodes()
+	name, nodes, err := clusterKindNodes()
 	if err != nil {
 		return err
+	}
+	if len(nodes) == 0 {
+		return fmt.Errorf("no nodes found in kind cluster %q", name)
 	}
 	for _, node := range nodes {
 		if err := run.LogCommand("docker", "cp", configPath, fmt.Sprintf(kubeletConfigPathTemplate, node)); err != nil {
@@ -129,7 +147,7 @@ func SetupGARAccess(ctx context.Context, registries []string) error {
 }
 
 func RefreshGARAccess(ctx context.Context) error {
-	nodes, err := clusterKindNodes()
+	_, nodes, err := clusterKindNodes()
 	if err != nil {
 		return err
 	}

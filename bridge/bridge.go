@@ -27,6 +27,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/unix"
 	"google.golang.org/grpc/codes"
@@ -83,6 +84,7 @@ type SocketHandler struct {
 	f         *os.File
 	rc        syscall.RawConn
 	rbuf      []byte
+	oob       []byte
 	closeOnce sync.Once
 }
 
@@ -120,6 +122,12 @@ func NewSocketHandler(ifaceName string) (*SocketHandler, error) {
 		return nil, fmt.Errorf("failed to bind raw socket to %s (index %d): %w", ifaceName, iface.Index, err)
 	}
 
+	// The kernel strips the outermost VLAN tag from received frames and reports it only in PACKET_AUXDATA.
+	if err := unix.SetsockoptInt(fd, unix.SOL_PACKET, unix.PACKET_AUXDATA, 1); err != nil {
+		_ = unix.Close(fd)
+		return nil, fmt.Errorf("failed to enable PACKET_AUXDATA on %s: %w", ifaceName, err)
+	}
+
 	mreq := unix.PacketMreq{
 		Ifindex: int32(iface.Index),
 		Type:    unix.PACKET_MR_PROMISC,
@@ -139,19 +147,23 @@ func NewSocketHandler(ifaceName string) (*SocketHandler, error) {
 		ifaceName: ifaceName,
 		f:         f,
 		rc:        rc,
-		rbuf:      make([]byte, maxFrameSize),
+		rbuf:      make([]byte, vlanTagLen+maxFrameSize),
+		oob:       make([]byte, unix.CmsgSpace(sizeofTpacketAuxdata)),
 	}, nil
 }
 
 // ReadPacket reads a single raw Ethernet frame from the socket, ignoring outgoing echo frames.
+// A VLAN tag that the kernel took off the frame is put back, so the frame is returned as it was on
+// the wire.
 func (s *SocketHandler) ReadPacket() ([]byte, error) {
+	buf := s.rbuf[vlanTagLen:]
 	for {
-		var n int
+		var n, oobn int
 		var from unix.Sockaddr
 		var serr error
 		if rerr := s.rc.Read(func(fd uintptr) bool {
 			for {
-				n, from, serr = unix.Recvfrom(int(fd), s.rbuf, 0)
+				n, oobn, _, from, serr = unix.Recvmsg(int(fd), buf, s.oob, 0)
 				if serr == unix.EINTR {
 					continue
 				}
@@ -169,10 +181,53 @@ func (s *SocketHandler) ReadPacket() ([]byte, error) {
 				continue
 			}
 		}
-		pkt := make([]byte, n)
-		copy(pkt, s.rbuf[:n])
+		frame := s.rbuf[vlanTagLen : vlanTagLen+n]
+		if tpid, tci, ok := vlanFromAuxdata(s.oob[:oobn]); ok && n >= macAddrsLen {
+			frame = insertVLANTag(s.rbuf[:vlanTagLen+n], tpid, tci)
+		}
+		pkt := make([]byte, len(frame))
+		copy(pkt, frame)
 		return pkt, nil
 	}
+}
+
+const (
+	macAddrsLen          = 12
+	vlanTagLen           = 4
+	sizeofTpacketAuxdata = int(unsafe.Sizeof(unix.TpacketAuxdata{}))
+)
+
+// vlanFromAuxdata returns the VLAN tag that the kernel took off a received frame, as reported in the
+// PACKET_AUXDATA control message in oob.
+func vlanFromAuxdata(oob []byte) (tpid, tci uint16, ok bool) {
+	msgs, err := unix.ParseSocketControlMessage(oob)
+	if err != nil {
+		return 0, 0, false
+	}
+	for _, m := range msgs {
+		if m.Header.Level != unix.SOL_PACKET || m.Header.Type != unix.PACKET_AUXDATA || len(m.Data) < sizeofTpacketAuxdata {
+			continue
+		}
+		aux := (*unix.TpacketAuxdata)(unsafe.Pointer(&m.Data[0]))
+		if aux.Status&unix.TP_STATUS_VLAN_VALID == 0 {
+			return 0, 0, false
+		}
+		tpid = unix.ETH_P_8021Q
+		if aux.Status&unix.TP_STATUS_VLAN_TPID_VALID != 0 {
+			tpid = aux.Vlan_tpid
+		}
+		return tpid, aux.Vlan_tci, true
+	}
+	return 0, 0, false
+}
+
+// insertVLANTag puts a VLAN tag after the MAC addresses of the frame in buf[vlanTagLen:] and returns
+// the tagged frame, which is all of buf.
+func insertVLANTag(buf []byte, tpid, tci uint16) []byte {
+	copy(buf[:macAddrsLen], buf[vlanTagLen:vlanTagLen+macAddrsLen])
+	binary.BigEndian.PutUint16(buf[macAddrsLen:], tpid)
+	binary.BigEndian.PutUint16(buf[macAddrsLen+2:], tci)
+	return buf
 }
 
 // WritePacket writes a raw Ethernet frame directly to the network interface.
