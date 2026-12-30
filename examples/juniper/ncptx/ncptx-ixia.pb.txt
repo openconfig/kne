@@ -1,0 +1,43 @@
+name: "ixia-c"
+nodes: {
+    name: "otg"
+    vendor: KEYSIGHT
+    version: "0.0.1-9999"
+}
+
+nodes: {
+    name: "ncptx"
+    vendor: JUNIPER
+    model: "ncptx"
+    os: "evo"
+    config: {
+        config_path: "/home/evo/configdisk"
+        config_file: "juniper.conf"
+        file: "juniper_channelized.config"
+        cert: {
+            self_signed: {
+                cert_name: "grpc-server-cert",
+                key_name: "N/A",
+                key_size: 4096,
+            }
+        }
+    }
+}
+links: {
+    a_node: "otg"
+    a_int: "eth1"
+    z_node: "ncptx"
+    z_int: "eth13"
+}
+links: {
+    a_node: "ncptx"
+    a_int: "eth21"
+    z_node: "otg"
+    z_int: "eth2"
+}
+links: {
+    a_node: "ncptx"
+    a_int: "eth29"
+    z_node: "otg"
+    z_int: "eth3"
+}

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -115,6 +117,7 @@ var (
 			Command: []string{"/sbin/cevoCntrEntryPoint"},
 			Env: map[string]string{
 				"JUNOS_EVOLVED_CONTAINER": "1",
+				"CPTX_CHANNELIZED":        "1",
 			},
 		},
 	}
@@ -131,6 +134,9 @@ func New(nodeImpl *node.Impl) (node.Node, error) {
 	nodeImpl.Proto = cfg
 	n := &Node{
 		Impl: nodeImpl,
+	}
+	if err := n.FixInterfaces(); err != nil {
+		return nil, err
 	}
 	return n, nil
 }
@@ -524,11 +530,16 @@ func (n *Node) Create(ctx context.Context) error {
 	}
 
 	// downward api - pass some useful values to container
-	if n.isChannelized() {
-		pb.Config.Env["CPTX_CHANNELIZED"] = "1"
+	if cpuLimit, ok := pb.Config.Env["CPTX_CPU_LIMIT"]; ok && cpuLimit != "" {
+		pb.Constraints["cpu"] = cpuLimit
+	} else {
+		pb.Config.Env["CPTX_CPU_LIMIT"] = pb.Constraints["cpu"]
 	}
-	pb.Config.Env["CPTX_CPU_LIMIT"] = pb.Constraints["cpu"]
-	pb.Config.Env["CPTX_MEMORY_LIMIT"] = pb.Constraints["memory"]
+	if memoryLimit, ok := pb.Config.Env["CPTX_MEMORY_LIMIT"]; ok && memoryLimit != "" {
+		pb.Constraints["memory"] = memoryLimit
+	} else {
+		pb.Config.Env["CPTX_MEMORY_LIMIT"] = pb.Constraints["memory"]
+	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: n.Name(),
@@ -785,6 +796,18 @@ fi
 	return nil
 }
 
+// mergeEnvDefaults copies each key/value from defaults into env when the key is
+// not already present in env. This lets caller-provided env vars (e.g. from a
+// featureprofiles textproto) take precedence while still receiving any default
+// env vars they did not explicitly override.
+func mergeEnvDefaults(env, defaults map[string]string) {
+	for k, v := range defaults {
+		if _, ok := env[k]; !ok {
+			env[k] = v
+		}
+	}
+}
+
 func defaults(pb *tpb.Node) *tpb.Node {
 	defaultNodeClone := proto.Clone(&defaultNode).(*tpb.Node)
 	if pb == nil {
@@ -844,7 +867,14 @@ func defaults(pb *tpb.Node) *tpb.Node {
 		pb.Config.Cert = defaultNodeClone.Config.Cert
 	}
 	if pb.Config.Env == nil {
-		pb.Config.Env = defaultNodeClone.Config.Env
+		pb.Config.Env = map[string]string{}
+	}
+	mergeEnvDefaults(pb.Config.Env, defaultNodeClone.Config.Env)
+	// CPTX_CHANNELIZED defaults to "1" (supplied via the default env map above).
+	// If the textproto sets it to anything other than "1", drop it entirely so it
+	// is not passed into the container.
+	if pb.Config.Env["CPTX_CHANNELIZED"] != "1" {
+		delete(pb.Config.Env, "CPTX_CHANNELIZED")
 	}
 	if pb.Config.EntryCommand == "" {
 		pb.Config.EntryCommand = fmt.Sprintf("kubectl exec -it %s -- cli", pb.Name)
@@ -873,15 +903,98 @@ func defaults(pb *tpb.Node) *tpb.Node {
 	return pb
 }
 
-// isChannelized is a helper function that returns 1 if cptx is channelized
-func (n *Node) isChannelized() bool {
-	interfaces := n.GetProto().GetInterfaces()
-	for key, value := range interfaces {
-		if strings.Contains(key, "eth") && strings.Contains(value.Name, ":") {
-			return true
+// MapEthInterfaceToJuniperPort maps an ethN interface using the CPTX_COSIM model
+// (BX or BT) and the requested channelized mode. It does not access KNE or a device.
+func MapEthInterfaceToJuniperPort(cosim string, channelized bool, ethInterface string) (string, error) {
+	cosim = strings.ToUpper(strings.TrimSpace(cosim))
+	if cosim != "BX" && cosim != "BT" {
+		return "", fmt.Errorf("unsupported CPTX_COSIM value %q: want BX or BT", cosim)
+	}
+	if !strings.HasPrefix(ethInterface, "eth") {
+		return "", fmt.Errorf("invalid eth interface %q: want ethN", ethInterface)
+	}
+
+	interfaceNumber, err := strconv.Atoi(strings.TrimPrefix(ethInterface, "eth"))
+	if err != nil {
+		return "", fmt.Errorf("invalid eth interface %q: %w", ethInterface, err)
+	}
+
+	if !channelized {
+		var firstInterface, lastInterface int
+		switch cosim {
+		case "BX":
+			firstInterface, lastInterface = 5, 40
+		case "BT":
+			firstInterface, lastInterface = 5, 16
+		}
+		if interfaceNumber < firstInterface || interfaceNumber > lastInterface {
+			return "", fmt.Errorf("interface %q is outside the %s unchannelized range eth%d..eth%d", ethInterface, cosim, firstInterface, lastInterface)
+		}
+		return fmt.Sprintf("et-0/0/%d", interfaceNumber-firstInterface), nil
+	}
+
+	var port, channel int
+	switch cosim {
+	case "BX":
+		if interfaceNumber < 5 || interfaceNumber > 292 {
+			return "", fmt.Errorf("interface %q is outside the BX channelized range eth5..eth292", ethInterface)
+		}
+		zeroBasedInterface := interfaceNumber - 5
+		port, channel = zeroBasedInterface/8, zeroBasedInterface%8
+	case "BT":
+		switch {
+		case interfaceNumber >= 5 && interfaceNumber <= 36:
+			zeroBasedInterface := interfaceNumber - 5
+			port, channel = zeroBasedInterface/8, zeroBasedInterface%8
+		case interfaceNumber >= 37 && interfaceNumber <= 40:
+			port, channel = 4, interfaceNumber-37
+		case interfaceNumber >= 41 && interfaceNumber <= 44:
+			port, channel = 6, interfaceNumber-41
+		case interfaceNumber >= 45 && interfaceNumber <= 76:
+			zeroBasedInterface := interfaceNumber - 45
+			port, channel = 8+zeroBasedInterface/8, zeroBasedInterface%8
+		default:
+			return "", fmt.Errorf("interface %q is outside the BT channelized ranges", ethInterface)
 		}
 	}
-	return false
+	return fmt.Sprintf("et-0/0/%d:%d", port, channel), nil
+}
+
+// FixInterfaces derives Juniper interface names from the topology's Linux interface keys.
+func (n *Node) FixInterfaces() error {
+	interfaces := n.GetProto().GetInterfaces()
+	ethInterfaces := make([]string, 0, len(interfaces))
+	for ethInterface := range interfaces {
+		if strings.HasPrefix(ethInterface, "eth") {
+			ethInterfaces = append(ethInterfaces, ethInterface)
+		}
+	}
+	sort.Strings(ethInterfaces)
+
+	cosim := n.GetProto().GetConfig().GetEnv()["CPTX_COSIM"]
+	if strings.TrimSpace(cosim) == "" {
+		cosim = "BT"
+	}
+	for _, ethInterface := range ethInterfaces {
+		interfaceNumber, err := strconv.Atoi(strings.TrimPrefix(ethInterface, "eth"))
+		if err != nil {
+			return fmt.Errorf("invalid eth interface %q: %w", ethInterface, err)
+		}
+		if interfaceNumber < 5 {
+			continue
+		}
+		juniperInterface, err := MapEthInterfaceToJuniperPort(cosim, n.isChannelized(), ethInterface)
+		if err != nil {
+			return fmt.Errorf("failed to map interface %q: %w", ethInterface, err)
+		}
+		interfaces[ethInterface].Name = juniperInterface
+	}
+	return nil
+}
+
+// isChannelized reports whether channelized mode is enabled for this node.
+func (n *Node) isChannelized() bool {
+	return n.GetProto().GetConfig().GetEnv()["CPTX_CHANNELIZED"] == "1"
 }
 
 func init() {
